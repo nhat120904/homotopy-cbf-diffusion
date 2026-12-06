@@ -175,7 +175,6 @@ def _eval_one_task(task: Tuple[str, str]) -> Dict[str, Any]:
     from interplan.planning.script.builders.benchmark_metric_builder import build_metrics_engines
     from interplan.planning.simulation.interplan_simulation import Simulation
     from nuplan.common.utils.distributed_scenario_filter import DistributedMode, DistributedScenarioFilter
-    from nuplan.planning.script.builders.observation_builder import build_observations
     from nuplan.planning.simulation.callback.multi_callback import MultiCallback
     from nuplan.planning.simulation.runner.simulations_runner import SimulationRunner
     from nuplan.planning.simulation.simulation_setup import SimulationSetup
@@ -221,7 +220,7 @@ def _eval_one_task(task: Tuple[str, str]) -> Dict[str, Any]:
 
     ego_controller = instantiate(cfg.ego_controller, scenario=sc)
     time_controller = instantiate(cfg.simulation_time_controller, scenario=sc)
-    observations = build_observations(cfg.observation, scenario=sc)
+    observations = instantiate(cfg.observation, scenario=sc)
     setup = SimulationSetup(
         time_controller=time_controller,
         observations=observations,

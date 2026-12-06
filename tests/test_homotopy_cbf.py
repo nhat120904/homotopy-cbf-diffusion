@@ -153,10 +153,10 @@ def test_homotopy_consistency_check_obstacle_side_and_snapback():
     pred_flip = np.stack([x, np.full_like(x, 2.0)], axis=-1)
     assert check_homotopy_consistency(pred_flip, ref_right, nom, obstacle_xyr_ego=obs) is False
 
-    # Case 3: No obstacles, but unguided DiT snaps back from y=-3.0 to nominal y=0.0 -> snap-back!
+    # Case 3: No obstacles -> open-road/traffic maneuver stays untouched by HCDP (returns True)
     ref_lane = np.stack([x, np.full_like(x, -3.0)], axis=-1)
-    pred_snap = np.stack([x, np.full_like(x, -0.2)], axis=-1)
-    assert check_homotopy_consistency(pred_snap, ref_lane, nom, obstacle_xyr_ego=None) is False
+    pred_lane = np.stack([x, np.full_like(x, -0.2)], axis=-1)
+    assert check_homotopy_consistency(pred_lane, ref_lane, nom, obstacle_xyr_ego=None) is True
 
 
 def test_hcdp_wrapper_preserves_consistent_branches_and_anchors_flips():

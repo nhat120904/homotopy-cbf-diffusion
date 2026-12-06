@@ -59,53 +59,44 @@ def check_homotopy_consistency(
     nom_xy_ego: np.ndarray,
     obstacle_xyr_ego: Optional[np.ndarray] = None,
     horizon_steps: int = 40,
-    snapback_thresh_m: float = 1.65,
 ) -> bool:
     """Return True iff `pred_xy_ego` remains in the same topological homotopy class as `ref_xy_ego`.
 
-    Checks two general topological invariants (completely scenario-agnostic):
-      1. Obstacle-passing side invariance: for every obstacle within `[1.0, 35.0] m` along `ref_xy_ego`
-         that `ref_xy_ego` passes cleanly on one side (`|side_ref| >= r_obs + 0.8`), `pred_xy_ego`
-         must remain on the same side (`side_pred * side_ref > 0`) and not collapse onto the obstacle.
-      2. No cross-homotopy snap-back toward nominal Branch 0: when `ref_xy_ego` is topologically
-         separated from `nom_xy_ego`, `pred_xy_ego` must not jump back closer to `nom_xy_ego` by
-         more than `snapback_thresh_m`.
+    Pure topological obstacle-passing side invariant (completely scenario-agnostic):
+      For every static obstacle within `[1.0, 35.0] m` along `ref_xy_ego` that the guided
+      corridor passes cleanly on one side (`|side_ref| >= r_obs + 0.75`), the unguided final
+      DiT prediction `pred_xy_ego` must remain on the same side (`side_pred * side_ref > 0`)
+      and not collapse into the obstacle's collision core.
+      When no obstacles define a topological split (e.g., open road or moving traffic lane
+      changes), returns True so DiT performs 100% unguided manifold polish.
     """
+    if obstacle_xyr_ego is None or obstacle_xyr_ego.shape[0] == 0:
+        return True
+
     H = min(horizon_steps, pred_xy_ego.shape[0], ref_xy_ego.shape[0])
     pred_sub = pred_xy_ego[:H]
     ref_sub = ref_xy_ego[:H]
-    nom_sub = nom_xy_ego[:H]
 
-    # 1. Obstacle-side topological invariant (winding / passing-side preservation)
-    if obstacle_xyr_ego is not None and obstacle_xyr_ego.shape[0] > 0:
-        obs_xy = obstacle_xyr_ego[:, :2]
-        obs_r = obstacle_xyr_ego[:, 2]
-        # Filter obstacles ahead within 38m of ego
-        in_range = (obs_xy[:, 0] >= 1.0) & (obs_xy[:, 0] <= 38.0) & (np.abs(obs_xy[:, 1]) <= 14.0)
-        if np.any(in_range):
-            ox = obs_xy[in_range]
-            orad = obs_r[in_range]
-            s_ref, side_ref = _signed_side_of_polyline(ref_sub, ox)
-            _, side_pred = _signed_side_of_polyline(pred_sub, ox)
-            for m in range(ox.shape[0]):
-                if s_ref[m] < 1.0 or s_ref[m] > 35.0:
-                    continue
-                # Only test obstacles where the corridor passes closely enough to define a topological side
-                if abs(side_ref[m]) > 6.0:
-                    continue
-                clear_thresh = float(orad[m]) + 0.75
-                if abs(side_ref[m]) >= clear_thresh:
-                    # Homotopy flip: unguided prediction crossed to opposite side OR into obstacle core!
-                    if (side_pred[m] * side_ref[m] <= 0.0) or (abs(side_pred[m]) < clear_thresh * 0.65):
-                        return False
+    obs_xy = obstacle_xyr_ego[:, :2]
+    obs_r = obstacle_xyr_ego[:, 2]
+    in_range = (obs_xy[:, 0] >= 1.0) & (obs_xy[:, 0] <= 38.0) & (np.abs(obs_xy[:, 1]) <= 14.0)
+    if not np.any(in_range):
+        return True
 
-    # 2. Cross-homotopy lateral snap-back toward nominal Branch 0
-    sep_ref_nom = float(np.mean(np.linalg.norm(ref_sub[10:] - nom_sub[10:], axis=-1)))
-    if sep_ref_nom >= 1.8:
-        err_pred_ref = float(np.mean(np.linalg.norm(pred_sub[10:] - ref_sub[10:], axis=-1)))
-        err_pred_nom = float(np.mean(np.linalg.norm(pred_sub[10:] - nom_sub[10:], axis=-1)))
-        if err_pred_ref > snapback_thresh_m and err_pred_nom < err_pred_ref:
-            return False
+    ox = obs_xy[in_range]
+    orad = obs_r[in_range]
+    s_ref, side_ref = _signed_side_of_polyline(ref_sub, ox)
+    _, side_pred = _signed_side_of_polyline(pred_sub, ox)
+    for m in range(ox.shape[0]):
+        if s_ref[m] < 1.0 or s_ref[m] > 35.0:
+            continue
+        if abs(side_ref[m]) > 6.0:
+            continue
+        clear_thresh = float(orad[m]) + 0.75
+        if abs(side_ref[m]) >= clear_thresh:
+            # Topological homotopy flip: unguided prediction crossed to opposite side or into obstacle core
+            if (side_pred[m] * side_ref[m] <= 0.0) or (abs(side_pred[m]) < clear_thresh * 0.65):
+                return False
 
     return True
 

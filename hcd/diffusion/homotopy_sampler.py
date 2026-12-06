@@ -1,19 +1,21 @@
-"""Early-Time Homotopy-Guided Parallel Diffusion Sampler for Frozen Diffusion-Planner.
+"""Early-Time Homotopy-Guided Parallel Diffusion Sampler with Homotopy-Consistent Denoising Projection (HCDP).
 
 Runs the frozen encoder ONCE and denoises K=4 topologically distinct homotopy branches
-in a single batched DPM-Solver++ pass with exact analytic posterior guidance in x_0-space:
-
-  x_0_tilde^(k)(t) = (1 - gamma_k(t)) * x_0_hat^(k)(t) + gamma_k(t) * r_k
-  gamma_k(t)       = 1[t >= t_off] * (lambda_k * sigma_t^2) / (lambda_k * sigma_t^2 + 1)
-
-Key properties:
-  1. Branch 0 (`nominal`) has lambda_0 = 0 (strictly unconditional prior preserved).
-  2. Guidance applies ONLY to ego channels during early diffusion steps (t >= t_off),
-     leaving all neighbor channels unguided so DiT cross-attention models interactive
-     neighbor reactions to ego's homotopy maneuver.
-  3. Guidance shuts off cleanly for t < t_off so the frozen denoiser projects each branch
-     back onto its learned smooth kinematic trajectory manifold.
-  4. Zero extra NFE and zero PyTorch autograd overhead.
+in a single batched DPM-Solver++ pass with:
+  1. Analytic logSNR-calibrated posterior guidance in x_0-space during denoising steps (t >= t_off):
+       x_0_tilde^(k)(t) = (1 - gamma_k(t)) * x_0_hat^(k)(t) + gamma_k(t) * r_k
+     where Branch 0 (`nominal`) has lambda_0 = 0 and all neighbor channels stay unguided.
+  2. Homotopy-Consistent Denoising Projection (HCDP) at the final denoise_to_zero step (t < t_off):
+     Evaluates whether the unguided DiT output `x_0_hat^(k)` remains in the SAME topological
+     homotopy class as its guided corridor `r_k`:
+       - Obstacle-side topological invariant: checks whether `x_0_hat^(k)` flipped to the
+         opposite side of any obstacle (or crossed into its collision radius) relative to `r_k`.
+       - Cross-homotopy snap-back invariant: checks whether `x_0_hat^(k)` jumped laterally away
+         from `r_k` back toward Branch 0 (`nominal`).
+     If homotopy-consistent, the pure unguided DiT manifold output is accepted untouched.
+     If a homotopy-class jump is detected, a proximal trust-region anchor projects the branch
+     back into its homotopy class without scenario-specific rules.
+  3. Deterministic per-step seeding (`torch.Generator`) for 100% reproducible closed-loop evaluation.
 """
 
 from __future__ import annotations
@@ -27,16 +29,99 @@ from diffusion_planner.model.diffusion_utils import dpm_solver_pytorch as dpm
 from hcd.homotopy.corridors import HomotopyCorridor
 
 
+def _signed_side_of_polyline(poly_xy: np.ndarray, obs_xy: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """For each obstacle `(M, 2)`, return `(s_along, signed_lateral_offset_of_poly_from_obs)`.
+
+    Positive signed_side means the trajectory passes to the LEFT of the obstacle;
+    negative means the trajectory passes to the RIGHT of the obstacle.
+    """
+    if poly_xy.shape[0] < 2 or obs_xy.shape[0] == 0:
+        return np.zeros(0), np.zeros(0)
+    diffs = np.diff(poly_xy, axis=0)
+    seg = np.maximum(np.hypot(diffs[:, 0], diffs[:, 1]), 1e-6)
+    s_cum = np.concatenate([[0.0], np.cumsum(seg)])
+    tang = diffs / seg[:, None]
+
+    d2 = np.sum((obs_xy[:, None, :] - poly_xy[None, :, :]) ** 2, axis=-1)
+    idx = np.argmin(d2, axis=1)
+    seg_idx = np.minimum(idx, poly_xy.shape[0] - 2)
+    # Vector from obstacle to nearest trajectory point
+    vec_obs_to_traj = poly_xy[seg_idx] - obs_xy
+    t_vec = tang[seg_idx]
+    left_n = np.stack([-t_vec[:, 1], t_vec[:, 0]], axis=-1)
+    signed_side = np.sum(vec_obs_to_traj * left_n, axis=-1)
+    return s_cum[seg_idx], signed_side
+
+
+def check_homotopy_consistency(
+    pred_xy_ego: np.ndarray,
+    ref_xy_ego: np.ndarray,
+    nom_xy_ego: np.ndarray,
+    obstacle_xyr_ego: Optional[np.ndarray] = None,
+    horizon_steps: int = 40,
+    snapback_thresh_m: float = 1.65,
+) -> bool:
+    """Return True iff `pred_xy_ego` remains in the same topological homotopy class as `ref_xy_ego`.
+
+    Checks two general topological invariants (completely scenario-agnostic):
+      1. Obstacle-passing side invariance: for every obstacle within `[1.0, 35.0] m` along `ref_xy_ego`
+         that `ref_xy_ego` passes cleanly on one side (`|side_ref| >= r_obs + 0.8`), `pred_xy_ego`
+         must remain on the same side (`side_pred * side_ref > 0`) and not collapse onto the obstacle.
+      2. No cross-homotopy snap-back toward nominal Branch 0: when `ref_xy_ego` is topologically
+         separated from `nom_xy_ego`, `pred_xy_ego` must not jump back closer to `nom_xy_ego` by
+         more than `snapback_thresh_m`.
+    """
+    H = min(horizon_steps, pred_xy_ego.shape[0], ref_xy_ego.shape[0])
+    pred_sub = pred_xy_ego[:H]
+    ref_sub = ref_xy_ego[:H]
+    nom_sub = nom_xy_ego[:H]
+
+    # 1. Obstacle-side topological invariant (winding / passing-side preservation)
+    if obstacle_xyr_ego is not None and obstacle_xyr_ego.shape[0] > 0:
+        obs_xy = obstacle_xyr_ego[:, :2]
+        obs_r = obstacle_xyr_ego[:, 2]
+        # Filter obstacles ahead within 38m of ego
+        in_range = (obs_xy[:, 0] >= 1.0) & (obs_xy[:, 0] <= 38.0) & (np.abs(obs_xy[:, 1]) <= 14.0)
+        if np.any(in_range):
+            ox = obs_xy[in_range]
+            orad = obs_r[in_range]
+            s_ref, side_ref = _signed_side_of_polyline(ref_sub, ox)
+            _, side_pred = _signed_side_of_polyline(pred_sub, ox)
+            for m in range(ox.shape[0]):
+                if s_ref[m] < 1.0 or s_ref[m] > 35.0:
+                    continue
+                # Only test obstacles where the corridor passes closely enough to define a topological side
+                if abs(side_ref[m]) > 6.0:
+                    continue
+                clear_thresh = float(orad[m]) + 0.75
+                if abs(side_ref[m]) >= clear_thresh:
+                    # Homotopy flip: unguided prediction crossed to opposite side OR into obstacle core!
+                    if (side_pred[m] * side_ref[m] <= 0.0) or (abs(side_pred[m]) < clear_thresh * 0.65):
+                        return False
+
+    # 2. Cross-homotopy lateral snap-back toward nominal Branch 0
+    sep_ref_nom = float(np.mean(np.linalg.norm(ref_sub[10:] - nom_sub[10:], axis=-1)))
+    if sep_ref_nom >= 1.8:
+        err_pred_ref = float(np.mean(np.linalg.norm(pred_sub[10:] - ref_sub[10:], axis=-1)))
+        err_pred_nom = float(np.mean(np.linalg.norm(pred_sub[10:] - nom_sub[10:], axis=-1)))
+        if err_pred_ref > snapback_thresh_m and err_pred_nom < err_pred_ref:
+            return False
+
+    return True
+
+
 class _HomotopyGuidedDiTWrapper(torch.nn.Module):
-    """Wraps frozen `decoder.dit` to inject analytic early-time homotopy guidance in x_0-space."""
+    """Wraps frozen `decoder.dit` with early-time posterior guidance + final-step HCDP verification."""
 
     def __init__(
         self,
         dit: torch.nn.Module,
         noise_schedule: dpm.NoiseScheduleVP,
+        state_normalizer: Any,
         target_ego_norm: torch.Tensor,  # (K, 1 + T, 4) normalized ego reference
+        ref_ego_phys: np.ndarray,  # (K, T, 2) physical ego-frame corridor references
         guidance_lambdas: torch.Tensor,  # (K,) per-branch guidance strength (0 for nominal)
-        ood_hold_mask: Optional[torch.Tensor] = None,  # (K,) float {0,1}: apply proximal trust-region at t=0.001 only for OOD static-blockage bypasses
+        obstacle_xyr_ego: Optional[np.ndarray] = None,  # (M, 3) physical obstacles for homotopy check
         t_off: float = 0.003,
         pos_only_weight: float = 0.85,
     ) -> None:
@@ -44,11 +129,14 @@ class _HomotopyGuidedDiTWrapper(torch.nn.Module):
         self.dit = dit
         self.model_type = dit.model_type
         self.noise_schedule = noise_schedule
+        self.state_normalizer = state_normalizer
         self.target_ego_norm = target_ego_norm
+        self.ref_ego_phys = ref_ego_phys
         self.guidance_lambdas = guidance_lambdas
-        self.ood_hold_mask = ood_hold_mask
+        self.obstacle_xyr_ego = obstacle_xyr_ego
         self.t_off = float(t_off)
         self.pos_only_weight = float(pos_only_weight)
+        self.hcdp_triggered_count: int = 0
 
     def forward(self, x: torch.Tensor, t: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         out = self.dit(x, t, **kwargs)  # (K, P, (1+T)*4)
@@ -61,19 +149,30 @@ class _HomotopyGuidedDiTWrapper(torch.nn.Module):
 
         if t_scalar < self.t_off:
             # Final denoise_to_zero step (t = 0.001, alpha = 0.9999):
-            # - For in-distribution maneuvers (nominal, traffic lane changes), let frozen DiT
-            #   perform 100% unguided manifold polish (preserves exact road geometry & DAC=100%).
-            # - For OOD static-blockage bypasses (construction cones, crashed/parked cars),
-            #   apply proximal homotopy trust-region anchor so DiT does not snap back into the obstacle.
-            if self.ood_hold_mask is None or float(self.ood_hold_mask.sum().item()) <= 0.0:
-                return out
-            hold_m = self.ood_hold_mask.to(out.device)  # (K,) in {0, 1}
+            # Homotopy-Consistent Denoising Projection (HCDP):
+            # Unnormalize unguided DiT ego prediction and test topological homotopy consistency.
+            # Only project branches whose unguided DiT polish jumped out of their homotopy class!
+            out_phys = self.state_normalizer.inverse(out_4)[:, 0, 1:, :2].detach().cpu().numpy()  # (K, T, 2)
+            nom_phys = out_phys[0]  # Branch 0 is always unconditional nominal
             x_4 = x.reshape(K, P, T_plus_1, 4)
             ego_tgt = self.target_ego_norm[:, 1:, :].to(out.device)
-            w_hold = (hold_m * (lam / (lam + 2.5))).view(K, 1, 1)
-            ego_anchored = 0.65 * x_4[:, 0, 1:, :] + 0.35 * ego_tgt
-            out_4[:, 0, 1:, :2] = (1.0 - w_hold) * out_4[:, 0, 1:, :2] + w_hold * ego_anchored[..., :2]
-            out_4[:, 0, 1:, 2:] = (1.0 - w_hold * 0.7) * out_4[:, 0, 1:, 2:] + (w_hold * 0.7) * ego_anchored[..., 2:]
+
+            for k in range(K):
+                lk = float(lam[k].item())
+                if lk <= 0.0:
+                    continue  # Branch 0 (nominal) is NEVER modified
+                consistent = check_homotopy_consistency(
+                    pred_xy_ego=out_phys[k],
+                    ref_xy_ego=self.ref_ego_phys[k],
+                    nom_xy_ego=nom_phys,
+                    obstacle_xyr_ego=self.obstacle_xyr_ego,
+                )
+                if not consistent:
+                    self.hcdp_triggered_count += 1
+                    w_hold = lk / (lk + 2.5)
+                    ego_anchored = 0.65 * x_4[k, 0, 1:, :] + 0.35 * ego_tgt[k]
+                    out_4[k, 0, 1:, :2] = (1.0 - w_hold) * out_4[k, 0, 1:, :2] + w_hold * ego_anchored[:, :2]
+                    out_4[k, 0, 1:, 2:] = (1.0 - w_hold * 0.7) * out_4[k, 0, 1:, 2:] + (w_hold * 0.7) * ego_anchored[:, 2:]
             return out_4.reshape(K, P, D)
 
         sigma_t = self.noise_schedule.marginal_std(t[:1]).to(out.device)
@@ -87,7 +186,6 @@ class _HomotopyGuidedDiTWrapper(torch.nn.Module):
         ego_pred = out_4[:, 0, 1:, :]  # (K, T, 4)
         ego_tgt = self.target_ego_norm[:, 1:, :].to(out.device)  # (K, T, 4)
 
-        # Full posterior pull on (x, y); softer pull on (cos, sin) so denoiser aligns heading smoothly
         g_xy = gamma
         g_hdg = gamma * self.pos_only_weight
         out_4[:, 0, 1:, :2] = (1.0 - g_xy) * ego_pred[..., :2] + g_xy * ego_tgt[..., :2]
@@ -100,22 +198,24 @@ def sample_homotopy_parallel_diffusion(
     encoder_outputs: Dict[str, torch.Tensor],
     norm_inputs: Dict[str, Any],
     corridors: List[HomotopyCorridor],
+    obstacle_xyr_ego: Optional[np.ndarray] = None,
     t_off: float = 0.003,
     diffusion_steps: int = 10,
     warm_start_alpha: float = 0.25,
     enable_homotopy_guidance: bool = True,
-) -> Tuple[np.ndarray, np.ndarray]:
+    seed: Optional[int] = None,
+) -> Tuple[np.ndarray, np.ndarray, int]:
     """Sample K joint `(ego, neighbors)` trajectories in ONE batched frozen-decoder pass.
 
     Returns:
       ego_trajs: `(K, 80, 4)` unnormalized `[x, y, cos_h, sin_h]` in ego frame
       nbr_trajs: `(K, Pn, 80, 4)` unnormalized coupled interactive neighbor predictions
+      hcdp_triggers: number of branches where Homotopy-Consistent Denoising Projection triggered
     """
     dec = getattr(decoder, "decoder", decoder)
     K = len(corridors)
     device = encoder_outputs["encoding"].device
 
-    # Repeat encoder outputs and normalized inputs across batch K
     enc_k = {"encoding": encoder_outputs["encoding"].repeat(K, 1, 1)}
     in_k = {
         k: v.repeat(K, *([1] * (v.ndim - 1))) if torch.is_tensor(v) else v
@@ -130,23 +230,25 @@ def sample_homotopy_parallel_diffusion(
     P = 1 + Pn
     T = dec._future_len
 
-    # Normalize homotopy corridor reference trajectories into Diffusion-Planner state space
     ref_ego_np = np.stack([c.reference_ego[:T] for c in corridors], axis=0)  # (K, T, 4)
-    # Prepend ego current state [0, 0, 1, 0] at t=0
     ego0_np = np.zeros((K, 1, 4), dtype=np.float32)
     ego0_np[:, 0, 2] = 1.0
     ref_full_np = np.concatenate([ego0_np, ref_ego_np.astype(np.float32)], axis=1)  # (K, 1+T, 4)
-    # Build dummy (K, P, 1+T, 4) tensor to apply exact state_normalizer
     dummy_all = torch.zeros((K, P, 1 + T, 4), dtype=torch.float32, device=device)
     dummy_all[:, 0, :, :] = torch.from_numpy(ref_full_np).to(device)
     target_ego_norm = dec._state_normalizer(dummy_all)[:, 0, :, :]  # (K, 1+T, 4)
 
-    # Initial noise x_T (matching Diffusion-Planner's exact 0.5 std scale)
-    noise = torch.randn((K, P, T, 4), device=device) * 0.5
+    # Deterministic per-step Gaussian noise generation (100% reproducible across runs!)
+    if seed is not None:
+        gen = torch.Generator(device=device)
+        gen.manual_seed(int(seed))
+        noise = torch.randn((K, P, T, 4), generator=gen, device=device) * 0.5
+    else:
+        noise = torch.randn((K, P, T, 4), device=device) * 0.5
+
     if enable_homotopy_guidance and warm_start_alpha > 0.0:
         for k, c in enumerate(corridors):
             if c.guidance_strength > 0.0:
-                # Forward-SDE consistent warm-start on ego latent noise to seed distinct homotopy basins
                 w = float(min(warm_start_alpha, 0.45))
                 noise[k, 0] = (1.0 - w) * noise[k, 0] + w * target_ego_norm[k, 1:]
 
@@ -158,23 +260,22 @@ def sample_homotopy_parallel_diffusion(
         return xt.reshape(K, P, -1)
 
     noise_schedule = dpm.NoiseScheduleVP(schedule="linear")
+    hcdp_wrapper: Optional[_HomotopyGuidedDiTWrapper] = None
     if enable_homotopy_guidance:
         lambdas = torch.tensor(
             [float(c.guidance_strength) for c in corridors], dtype=torch.float32, device=device
         )
-        ood_hold = torch.tensor(
-            [1.0 if (c.blocked_ahead and c.is_oncoming_overtake and c.valid) else 0.0 for c in corridors],
-            dtype=torch.float32,
-            device=device,
-        )
-        wrapped_dit: torch.nn.Module = _HomotopyGuidedDiTWrapper(
+        hcdp_wrapper = _HomotopyGuidedDiTWrapper(
             dit=dec.dit,
             noise_schedule=noise_schedule,
+            state_normalizer=dec._state_normalizer,
             target_ego_norm=target_ego_norm,
+            ref_ego_phys=ref_ego_np[:, :, :2],
             guidance_lambdas=lambdas,
-            ood_hold_mask=ood_hold,
+            obstacle_xyr_ego=obstacle_xyr_ego,
             t_off=t_off,
         )
+        wrapped_dit: torch.nn.Module = hcdp_wrapper
     else:
         wrapped_dit = dec.dit
 
@@ -209,4 +310,5 @@ def sample_homotopy_parallel_diffusion(
         preds = dec._state_normalizer.inverse(x0.reshape(K, P, -1, 4))[:, :, 1:]  # (K, P, T, 4)
 
     preds_np = preds.detach().cpu().numpy().astype(np.float64)
-    return preds_np[:, 0, :, :], preds_np[:, 1:, :, :]
+    triggers = hcdp_wrapper.hcdp_triggered_count if hcdp_wrapper is not None else 0
+    return preds_np[:, 0, :, :], preds_np[:, 1:, :, :], triggers

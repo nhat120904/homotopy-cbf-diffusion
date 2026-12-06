@@ -1,4 +1,4 @@
-"""Unit tests for Homotopy Corridor Guidance and Contingent Multi-Agent CBF-QP Shield."""
+"""Unit tests for Homotopy Corridor Guidance, HCDP Verification, and Contingent CBF-QP Shield."""
 
 from __future__ import annotations
 
@@ -9,10 +9,12 @@ import torch
 from shapely.geometry import box as shp_box
 
 from diffusion_planner.model.diffusion_utils import dpm_solver_pytorch as dpm
-from hcd.diffusion.homotopy_sampler import _HomotopyGuidedDiTWrapper
+from hcd.diffusion.homotopy_sampler import (
+    _HomotopyGuidedDiTWrapper,
+    check_homotopy_consistency,
+)
 from hcd.homotopy.corridors import DrivableAreaCache
 from hcd.safety.contingent_cbf import (
-    CBFConfig,
     SceneObstacles,
     shield_trajectory_cbf_qp,
 )
@@ -41,6 +43,11 @@ def _make_corridor_drivable_cache(xmin=-10.0, xmax=90.0, ymin=-6.0, ymax=6.0) ->
     return cache
 
 
+class _IdentityStateNormalizer:
+    def inverse(self, x: torch.Tensor) -> torch.Tensor:
+        return x
+
+
 def test_zero_intervention_fast_path():
     """Nominal safe trajectory must pass through CBF-QP with zero modification."""
     ego = _make_ego_state(speed=8.0)
@@ -65,7 +72,6 @@ def test_lateral_cbf_clears_construction_cone_and_stays_in_drivable_area():
     """Static cone near right edge of ego path must be smoothly cleared laterally without leaving road."""
     ego = _make_ego_state(speed=6.0)
     traj = _make_straight_traj(speed=6.0)
-    # Place construction cone at (x=14.0, y=-0.9) intruding into ego's right bumper
     obs = SceneObstacles(
         static_disks=np.array([[14.0, -0.9, 0.60]], dtype=np.float64),
         dyn_cv_disks=np.zeros((0, 40, 3)),
@@ -80,7 +86,6 @@ def test_lateral_cbf_clears_construction_cone_and_stays_in_drivable_area():
     assert res.intervened
     assert res.max_static_viol <= 1e-3
     assert res.max_dac_viol <= 1e-3
-    # Ego should have shifted left (+y) around the cone
     assert np.max(res.trajectory_ego[:35, 1]) > 0.35
 
 
@@ -89,7 +94,6 @@ def test_drivable_area_cbf_pulls_offroad_trajectory_inside():
     ego = _make_ego_state(speed=6.0)
     t = np.arange(1, 81, dtype=np.float64) * 0.1
     x = 6.0 * t
-    # Drifts smoothly right toward y=-2.8 while road edge is at y=-2.2
     y = -2.8 * np.minimum(1.0, (t / 2.5) ** 2)
     traj = np.stack([x, y, np.ones_like(x), np.zeros_like(x)], axis=-1)
     obs = SceneObstacles(
@@ -113,7 +117,6 @@ def test_longitudinal_cbf_brakes_for_jaywalking_pedestrian():
     traj = _make_straight_traj(speed=6.5)
     H = 40
     ts = np.arange(1, H + 1, dtype=np.float64) * 0.1
-    # Pedestrian starts at (x=15.0, y=-3.2) walking across lane at vy=+1.5 m/s
     ped = np.zeros((1, H, 3), dtype=np.float64)
     ped[0, :, 0] = 15.0
     ped[0, :, 1] = -3.2 + 1.5 * np.minimum(ts, 2.8)
@@ -127,7 +130,6 @@ def test_longitudinal_cbf_brakes_for_jaywalking_pedestrian():
         dyn_init_xy=np.array([[15.0, -3.2]]),
         dyn_init_vxy=np.array([[0.0, 1.5]]),
     )
-    # Narrow 1-lane road so lateral swerve isn't enough -> must brake!
     cache = _make_corridor_drivable_cache(ymin=-1.8, ymax=1.8)
     res = shield_trajectory_cbf_qp(traj, ego, obs, cache)
     assert res.intervened
@@ -135,36 +137,80 @@ def test_longitudinal_cbf_brakes_for_jaywalking_pedestrian():
     assert res.max_dyn_viol <= 1e-3
 
 
-def test_early_time_homotopy_wrapper_invariants():
-    """Verify Branch 0 is strictly untouched, neighbor channels untouched, and guidance shuts off at t < t_off."""
+def test_homotopy_consistency_check_obstacle_side_and_snapback():
+    """HCDP must accept same-side trajectories and reject obstacle-side flips or nominal snap-backs."""
+    x = np.linspace(0.5, 25.0, 40)
+    nom = np.stack([x, np.zeros_like(x)], axis=-1)
+    # Corridor passes cleanly to the RIGHT (y = -2.5) of obstacle at (12.0, +0.5, r=0.6)
+    ref_right = np.stack([x, np.full_like(x, -2.5)], axis=-1)
+    obs = np.array([[12.0, 0.5, 0.6]], dtype=np.float64)
+
+    # Case 1: Unguided DiT stays on the RIGHT (y = -2.2) -> homotopy-consistent!
+    pred_same = np.stack([x, np.full_like(x, -2.2)], axis=-1)
+    assert check_homotopy_consistency(pred_same, ref_right, nom, obstacle_xyr_ego=obs) is True
+
+    # Case 2: Unguided DiT flips to the LEFT (y = +2.0) -> obstacle-side homotopy flip!
+    pred_flip = np.stack([x, np.full_like(x, 2.0)], axis=-1)
+    assert check_homotopy_consistency(pred_flip, ref_right, nom, obstacle_xyr_ego=obs) is False
+
+    # Case 3: No obstacles, but unguided DiT snaps back from y=-3.0 to nominal y=0.0 -> snap-back!
+    ref_lane = np.stack([x, np.full_like(x, -3.0)], axis=-1)
+    pred_snap = np.stack([x, np.full_like(x, -0.2)], axis=-1)
+    assert check_homotopy_consistency(pred_snap, ref_lane, nom, obstacle_xyr_ego=None) is False
+
+
+def test_hcdp_wrapper_preserves_consistent_branches_and_anchors_flips():
+    """Verify Branch 0 & neighbors untouched; HCDP anchors ONLY homotopy-inconsistent branches at t=0.001."""
 
     class DummyDiT(torch.nn.Module):
-        def __init__(self):
+        def __init__(self, out_const: torch.Tensor):
             super().__init__()
             self.model_type = "x_start"
+            self.out_const = out_const
 
         def forward(self, x, t, **kwargs):
-            return torch.zeros_like(x)
+            return self.out_const.clone()
 
-    K, P, T = 4, 3, 10
-    dit = DummyDiT()
-    ns = dpm.NoiseScheduleVP(schedule="linear")
-    target = torch.ones((K, 1 + T, 4)) * 2.0
-    lambdas = torch.tensor([0.0, 1.5, 2.5, 2.5])
-    ood_hold = torch.tensor([0.0, 0.0, 1.0, 0.0])
-    wrapper = _HomotopyGuidedDiTWrapper(dit, ns, target, lambdas, ood_hold_mask=ood_hold, t_off=0.22)
+    K, P, T = 4, 3, 20
+    x_grid = np.linspace(1.0, 20.0, T)
+    # Corridor references: Branch 0=0, Branch 1=0, Branch 2=-2.5 (right of obs), Branch 3=+2.5 (left of obs)
+    ref_phys = np.zeros((K, T, 2), dtype=np.float64)
+    ref_phys[:, :, 0] = x_grid[None, :]
+    ref_phys[2, :, 1] = -2.5
+    ref_phys[3, :, 1] = 2.5
 
-    x_in = torch.zeros((K, P, (1 + T) * 4))
-    # Early time t = 0.8: Branch 0 untouched, Branch 1..3 ego shifted, neighbors untouched
-    out_early = wrapper(x_in, torch.full((K,), 0.8)).reshape(K, P, 1 + T, 4)
-    assert torch.allclose(out_early[0], torch.zeros_like(out_early[0]))
-    assert torch.allclose(out_early[:, 1:], torch.zeros_like(out_early[:, 1:]))
-    assert float(out_early[2, 0, 1:, :2].mean()) > 0.5
+    # Dummy DiT predicts: Branch 2 flipped to +2.0 (INCONSISTENT!), Branch 3 stayed at +2.3 (CONSISTENT!)
+    dit_out = torch.zeros((K, P, 1 + T, 4))
+    dit_out[:, 0, 1:, 0] = torch.from_numpy(x_grid).float()[None, :]
+    dit_out[2, 0, 1:, 1] = 2.0  # flipped across obstacle at (10, 0)
+    dit_out[3, 0, 1:, 1] = 2.3  # consistent with ref +2.5
+    dit = DummyDiT(dit_out.reshape(K, P, -1))
 
-    # Late/denoise_to_zero time t = 0.001 < t_off: Branch 0, in-dist Branch 1/3, and ALL neighbors untouched;
-    # OOD bypass Branch 2 retains proximal homotopy anchor without jumping across classes
-    out_late = wrapper(x_in, torch.full((K,), 0.001)).reshape(K, P, 1 + T, 4)
-    assert torch.allclose(out_late[0], torch.zeros_like(out_late[0]))
-    assert torch.allclose(out_late[1], torch.zeros_like(out_late[1]))
-    assert torch.allclose(out_late[:, 1:], torch.zeros_like(out_late[:, 1:]))
-    assert float(out_late[2, 0, 1:, :2].mean()) > 0.2
+    target_norm = torch.zeros((K, 1 + T, 4))
+    target_norm[:, 1:, :2] = torch.from_numpy(ref_phys).float()
+    lambdas = torch.tensor([0.0, 1.5, 4.0, 4.0])
+    obs = np.array([[10.0, 0.0, 0.6]], dtype=np.float64)
+
+    wrapper = _HomotopyGuidedDiTWrapper(
+        dit=dit,
+        noise_schedule=dpm.NoiseScheduleVP(schedule="linear"),
+        state_normalizer=_IdentityStateNormalizer(),
+        target_ego_norm=target_norm,
+        ref_ego_phys=ref_phys,
+        guidance_lambdas=lambdas,
+        obstacle_xyr_ego=obs,
+        t_off=0.01,
+    )
+
+    x_in = torch.zeros((K, P, 1 + T, 4))
+    x_in[:, 0, 1:, :2] = torch.from_numpy(ref_phys).float()
+    out_late = wrapper(x_in.reshape(K, P, -1), torch.full((K,), 0.001)).reshape(K, P, 1 + T, 4)
+
+    # Branch 0 and ALL neighbors untouched
+    assert torch.allclose(out_late[0], dit_out[0])
+    assert torch.allclose(out_late[:, 1:], dit_out[:, 1:])
+    # Branch 3 (homotopy-consistent) accepted UNTOUCHED from DiT
+    assert torch.allclose(out_late[3, 0], dit_out[3, 0])
+    # Branch 2 (flipped across obstacle) anchored back toward negative y
+    assert float(out_late[2, 0, 1:, 1].mean()) < 0.0
+    assert wrapper.hcdp_triggered_count == 1

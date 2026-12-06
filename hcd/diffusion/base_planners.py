@@ -102,15 +102,18 @@ def build_cached_diffusion_planner(
         guidance_fn = GuidanceWrapper()
 
     class CachedDiffusionPlanner(DiffusionPlanner):
-        def __init__(self, *args, use_no_grad: bool = True, **kwargs):
+        def __init__(self, *args, use_no_grad: bool = True, base_seed: int = 42, **kwargs):
             super().__init__(*args, **kwargs)
             self._weights_loaded = False
             self._use_no_grad = use_no_grad
+            self._base_seed = int(base_seed)
+            self._step_idx = 0
 
         def name(self) -> str:
             return "diffusion_planner_guided" if not self._use_no_grad else "diffusion_planner"
 
         def initialize(self, initialization) -> None:
+            self._step_idx = 0
             if not self._weights_loaded:
                 super().initialize(initialization)
                 self._weights_loaded = True
@@ -120,6 +123,8 @@ def build_cached_diffusion_planner(
                 self._initialization = initialization
 
         def compute_planner_trajectory(self, current_input):
+            torch.manual_seed(self._base_seed + self._step_idx * 1009)
+            self._step_idx += 1
             if self._use_no_grad:
                 with torch.no_grad():
                     return super().compute_planner_trajectory(current_input)
@@ -167,6 +172,7 @@ def build_best_of_k_diffusion_planner(
             self._weights_loaded = False
             self.k_samples = int(k_samples)
             self.base_seed = int(base_seed)
+            self._step_idx = 0
             self.diagnostics: List[Dict[str, float]] = []
 
         def name(self) -> str:
@@ -174,6 +180,7 @@ def build_best_of_k_diffusion_planner(
 
         def initialize(self, initialization) -> None:
             self.diagnostics.clear()
+            self._step_idx = 0
             if not self._weights_loaded:
                 super().initialize(initialization)
                 self._weights_loaded = True
@@ -190,6 +197,8 @@ def build_best_of_k_diffusion_planner(
 
         def compute_planner_trajectory(self, current_input):
             K = self.k_samples
+            torch.manual_seed(self.base_seed + self._step_idx * 1009)
+            self._step_idx += 1
             with torch.no_grad():
                 inputs = self.planner_input_to_model_inputs(current_input)
                 norm_inputs = self.observation_normalizer(inputs)

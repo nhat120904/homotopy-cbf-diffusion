@@ -46,6 +46,7 @@ class HCDConfig:
     t_off: float = 0.003
     diffusion_steps: int = 10
     warm_start_alpha: float = 0.25
+    base_seed: int = 42
     # Mode selection scoring weights
     w_coll: float = 260.0
     w_dac: float = 200.0
@@ -126,6 +127,7 @@ def build_hcd_planner(
             self.cbf_cfg = cbf_cfg
             self._drivable_cache = DrivableAreaCache()
             self._prev_mode_idx: int = 0
+            self._step_idx: int = 0
             self.diagnostics: List[Dict[str, float]] = []
 
         def name(self) -> str:
@@ -134,6 +136,7 @@ def build_hcd_planner(
         def initialize(self, initialization) -> None:
             self._drivable_cache.reset()
             self._prev_mode_idx = 0
+            self._step_idx = 0
             self.diagnostics.clear()
             if not self._weights_loaded:
                 super().initialize(initialization)
@@ -173,20 +176,32 @@ def build_hcd_planner(
             if self.hcd_cfg.single_mode_only:
                 corridors = corridors[:1]
 
-            # 2. Run Frozen Diffusion-Planner Encoder ONCE & Parallel Guided Decoder
+            # 2. Extract Unified Scene Obstacles (used for both topological HCDP check & Contingent CBF-QP)
+            obstacles = extract_scene_obstacles(
+                tracked_objects,
+                ego_pose,
+                self.cbf_cfg,
+                observation_history=current_input.history.observations,
+            )
+
+            # 3. Run Frozen Diffusion-Planner Encoder ONCE & Parallel Guided Decoder (deterministic seed)
+            step_seed = self.hcd_cfg.base_seed + self._step_idx * 1009
+            self._step_idx += 1
             with torch.no_grad():
                 inputs = self.planner_input_to_model_inputs(current_input)
                 norm_inputs = self.observation_normalizer(inputs)
                 enc_out = self._planner.encoder(norm_inputs)
-                ego_trajs, nbr_trajs = sample_homotopy_parallel_diffusion(
+                ego_trajs, nbr_trajs, hcdp_triggers = sample_homotopy_parallel_diffusion(
                     decoder=self._planner.decoder,
                     encoder_outputs=enc_out,
                     norm_inputs=norm_inputs,
                     corridors=corridors,
+                    obstacle_xyr_ego=obstacles.static_disks,
                     t_off=self.hcd_cfg.t_off,
                     diffusion_steps=self.hcd_cfg.diffusion_steps,
                     warm_start_alpha=self.hcd_cfg.warm_start_alpha,
                     enable_homotopy_guidance=self.hcd_cfg.enable_homotopy,
+                    seed=step_seed,
                 )
 
             K = len(corridors)
@@ -196,9 +211,8 @@ def build_hcd_planner(
             # neighbor_agents_past columns [6, 7] are [width, length] -> pass [length, width]
             nbr_lw = nbr_past[:, [7, 6]] if nbr_past.shape[1] >= 8 else None
 
-            # 3. Compute Cross-Branch Neighbor Ensemble Dispersion (for Contingent Uncertainty Tube)
+            # 4. Compute Cross-Branch Neighbor Ensemble Dispersion (for Contingent Uncertainty Tube)
             if K > 1:
-                # Euclidean std across K branches for each neighbor & horizon step: (Pn, H)
                 H_cbf = self.cbf_cfg.horizon_steps
                 nbr_ens_std = np.sqrt(
                     np.sum(np.var(nbr_trajs[:, :, :H_cbf, :2], axis=0), axis=-1)
@@ -206,13 +220,7 @@ def build_hcd_planner(
             else:
                 nbr_ens_std = None
 
-            # Extract Unified Scene Obstacles & Apply Contingent CBF-QP Shield per Branch
-            obstacles = extract_scene_obstacles(
-                tracked_objects,
-                ego_pose,
-                self.cbf_cfg,
-                observation_history=current_input.history.observations,
-            )
+            # Apply Contingent CBF-QP Shield per Branch
             results: List[CBFShieldResult] = []
             for k in range(K):
                 if self.hcd_cfg.enable_cbf:
@@ -316,6 +324,7 @@ def build_hcd_planner(
                     "cbf_int_l2": float(best_res.intervention_l2),
                     "cbf_braked": float(best_res.braking_applied > 0.0),
                     "blocked_ahead": float(nom_blocked),
+                    "hcdp_triggers": float(hcdp_triggers),
                     "any_safe": float(
                         any(
                             (r.max_static_viol + r.max_dyn_viol + r.max_dac_viol) <= 1e-4

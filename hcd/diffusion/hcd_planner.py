@@ -1,0 +1,351 @@
+"""Unified HCDPlanner (Homotopy-Guided Parallel Diffusion + Contingent Multi-Agent CBF-QP)
+and clean ablations (`dp_single_cbf`, `hcd_no_cbf`, `hcd_no_homotopy`, `hcd_full`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import torch
+
+from diffusion_planner.planner.planner import DiffusionPlanner
+from diffusion_planner.utils.config import Config
+from nuplan.planning.simulation.planner.ml_planner.transform_utils import (
+    transform_predictions_to_states,
+)
+from nuplan.planning.simulation.trajectory.interpolated_trajectory import (
+    InterpolatedTrajectory,
+)
+from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
+
+from hcd.diffusion.homotopy_sampler import sample_homotopy_parallel_diffusion
+from hcd.homotopy.corridors import (
+    DrivableAreaCache,
+    HomotopyCorridor,
+    extract_homotopy_corridors,
+)
+from hcd.safety.contingent_cbf import (
+    CBFConfig,
+    CBFShieldResult,
+    extract_scene_obstacles,
+    shield_trajectory_cbf_qp,
+)
+
+
+@dataclass
+class HCDConfig:
+    """Configuration for Homotopy-Guided Parallel Diffusion + Contingent CBF-QP."""
+
+    mode_variant: str = "hcd_full"  # "dp_single_cbf" | "hcd_no_cbf" | "hcd_no_homotopy" | "hcd_full"
+    enable_homotopy: bool = True
+    enable_cbf: bool = True
+    single_mode_only: bool = False
+    t_off: float = 0.003
+    diffusion_steps: int = 10
+    warm_start_alpha: float = 0.25
+    # Mode selection scoring weights
+    w_coll: float = 260.0
+    w_dac: float = 200.0
+    w_prog: float = 1.15
+    w_goal_lane: float = 8.0
+    w_int: float = 2.0
+    w_lat_shift: float = 3.0
+    w_dyn_ttc: float = 16.0
+    w_brake: float = 0.85
+    w_oncoming: float = 4.0
+    w_hysteresis: float = 1.2
+    w_nominal_prior: float = 1.4
+
+
+def _route_progress_score(traj_ego: np.ndarray, corridor: HomotopyCorridor) -> float:
+    """Measure smooth forward progress along the corridor (0..4.0s) projected onto route direction."""
+    # Use 4.0s horizon displacement along corridor tangent
+    p_end = traj_ego[39, :2]
+    p_mid = traj_ego[19, :2]
+    cl = corridor.centerline_ego
+    if cl.shape[0] >= 2:
+        # Project endpoint onto corridor centerline arc length
+        d2 = np.sum((cl - p_end[None, :]) ** 2, axis=-1)
+        idx = int(np.argmin(d2))
+        diffs = np.diff(cl[: idx + 1], axis=0)
+        s_end = float(np.sum(np.hypot(diffs[:, 0], diffs[:, 1]))) if diffs.shape[0] > 0 else 0.0
+        lat_err = float(np.sqrt(d2[idx]))
+        # Penalize straying wildly away from corridor centerline
+        return s_end - 0.35 * max(0.0, lat_err - 1.2)
+    return float(max(0.0, p_end[0]) + 0.3 * max(0.0, p_mid[0]))
+
+
+def build_hcd_planner(
+    ckpt_dir: Path,
+    variant: str = "hcd_full",
+    device: str = "cpu",
+    cbf_cfg: Optional[CBFConfig] = None,
+) -> Any:
+    """Factory for `hcd_full` and its 3 clean ablations (`dp_single_cbf`, `hcd_no_cbf`, `hcd_no_homotopy`)."""
+    if variant == "dp_single_cbf":
+        hcfg = HCDConfig(
+            mode_variant=variant,
+            enable_homotopy=False,
+            enable_cbf=True,
+            single_mode_only=True,
+        )
+    elif variant == "hcd_no_cbf":
+        hcfg = HCDConfig(
+            mode_variant=variant,
+            enable_homotopy=True,
+            enable_cbf=False,
+            single_mode_only=False,
+        )
+    elif variant == "hcd_no_homotopy":
+        hcfg = HCDConfig(
+            mode_variant=variant,
+            enable_homotopy=False,
+            enable_cbf=True,
+            single_mode_only=False,
+        )
+    elif variant == "hcd_full":
+        hcfg = HCDConfig(
+            mode_variant=variant,
+            enable_homotopy=True,
+            enable_cbf=True,
+            single_mode_only=False,
+        )
+    else:
+        raise ValueError(f"Unknown HCD variant: {variant}")
+
+    scfg = cbf_cfg if cbf_cfg is not None else CBFConfig()
+
+    class HCDDiffusionPlanner(DiffusionPlanner):
+        def __init__(self, *args, hcd_cfg: HCDConfig, cbf_cfg: CBFConfig, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._weights_loaded = False
+            self.hcd_cfg = hcd_cfg
+            self.cbf_cfg = cbf_cfg
+            self._drivable_cache = DrivableAreaCache()
+            self._prev_mode_idx: int = 0
+            self.diagnostics: List[Dict[str, float]] = []
+
+        def name(self) -> str:
+            return self.hcd_cfg.mode_variant
+
+        def initialize(self, initialization) -> None:
+            self._drivable_cache.reset()
+            self._prev_mode_idx = 0
+            self.diagnostics.clear()
+            if not self._weights_loaded:
+                super().initialize(initialization)
+                self._weights_loaded = True
+            else:
+                self._map_api = initialization.map_api
+                self._route_roadblock_ids = initialization.route_roadblock_ids
+                self._initialization = initialization
+
+        def summary_diagnostics(self) -> Dict[str, float]:
+            if not self.diagnostics:
+                return {}
+            keys = self.diagnostics[0].keys()
+            return {f"diag_{k}": float(np.mean([d[k] for d in self.diagnostics])) for k in keys}
+
+        def compute_planner_trajectory(self, current_input):
+            ego_state = current_input.history.ego_states[-1]
+            ego_pose = (
+                float(ego_state.rear_axle.x),
+                float(ego_state.rear_axle.y),
+                float(ego_state.rear_axle.heading),
+            )
+            obs = current_input.history.observations[-1]
+            tracked_objects = list(getattr(obs, "tracked_objects", []))
+            mission_goal = getattr(self._initialization, "mission_goal", None)
+
+            # 1. Extract Topological Homotopy Corridors (and update cached drivable area)
+            corridors = extract_homotopy_corridors(
+                ego_state=ego_state,
+                map_api=self._map_api,
+                route_roadblock_ids=self._route_roadblock_ids,
+                mission_goal=mission_goal,
+                tracked_objects=tracked_objects,
+                drivable_cache=self._drivable_cache,
+                horizon_steps=int(round(self._future_horizon / self._step_interval)),
+            )
+            if self.hcd_cfg.single_mode_only:
+                corridors = corridors[:1]
+
+            # 2. Run Frozen Diffusion-Planner Encoder ONCE & Parallel Guided Decoder
+            with torch.no_grad():
+                inputs = self.planner_input_to_model_inputs(current_input)
+                norm_inputs = self.observation_normalizer(inputs)
+                enc_out = self._planner.encoder(norm_inputs)
+                ego_trajs, nbr_trajs = sample_homotopy_parallel_diffusion(
+                    decoder=self._planner.decoder,
+                    encoder_outputs=enc_out,
+                    norm_inputs=norm_inputs,
+                    corridors=corridors,
+                    t_off=self.hcd_cfg.t_off,
+                    diffusion_steps=self.hcd_cfg.diffusion_steps,
+                    warm_start_alpha=self.hcd_cfg.warm_start_alpha,
+                    enable_homotopy_guidance=self.hcd_cfg.enable_homotopy,
+                )
+
+            K = len(corridors)
+            Pn = nbr_trajs.shape[1]
+            nbr_past = inputs["neighbor_agents_past"][0, :Pn, -1].detach().cpu().numpy()
+            nbr_valid = np.sum(np.abs(nbr_past[:, :4]) > 1e-6, axis=-1) > 0
+            # neighbor_agents_past columns [6, 7] are [width, length] -> pass [length, width]
+            nbr_lw = nbr_past[:, [7, 6]] if nbr_past.shape[1] >= 8 else None
+
+            # 3. Compute Cross-Branch Neighbor Ensemble Dispersion (for Contingent Uncertainty Tube)
+            if K > 1:
+                # Euclidean std across K branches for each neighbor & horizon step: (Pn, H)
+                H_cbf = self.cbf_cfg.horizon_steps
+                nbr_ens_std = np.sqrt(
+                    np.sum(np.var(nbr_trajs[:, :, :H_cbf, :2], axis=0), axis=-1)
+                )
+            else:
+                nbr_ens_std = None
+
+            # Extract Unified Scene Obstacles & Apply Contingent CBF-QP Shield per Branch
+            obstacles = extract_scene_obstacles(
+                tracked_objects,
+                ego_pose,
+                self.cbf_cfg,
+                observation_history=current_input.history.observations,
+            )
+            results: List[CBFShieldResult] = []
+            for k in range(K):
+                if self.hcd_cfg.enable_cbf:
+                    res = shield_trajectory_cbf_qp(
+                        traj_ego=ego_trajs[k],
+                        ego_state=ego_state,
+                        obstacles=obstacles,
+                        drivable_cache=self._drivable_cache,
+                        nbr_traj_k=nbr_trajs[k],
+                        nbr_valid=nbr_valid,
+                        nbr_lw=nbr_lw,
+                        nbr_ens_std=nbr_ens_std,
+                        cfg=self.cbf_cfg,
+                        speed_limit=corridors[k].speed_limit,
+                    )
+                else:
+                    # Evaluate barriers for mode selection WITHOUT modifying the trajectory
+                    from hcd.safety.contingent_cbf import (
+                        _build_diffusion_nbr_disks,
+                        _evaluate_barriers,
+                    )
+
+                    H = self.cbf_cfg.horizon_steps
+                    cidx = np.unique(np.concatenate([np.arange(0, 15), np.arange(15, H, 2)]))
+                    dnbr = _build_diffusion_nbr_disks(
+                        nbr_trajs[k], nbr_valid, nbr_lw, H, self.cbf_cfg.vehicle_dyn_margin_m
+                    )
+                    st_v, dy_v, dac_v, min_cl, min_dcl, _ = _evaluate_barriers(
+                        ego_trajs[k], ego_pose, obstacles, dnbr, self._drivable_cache, self.cbf_cfg, cidx
+                    )
+                    res = CBFShieldResult(
+                        trajectory_ego=ego_trajs[k].copy(),
+                        intervened=False,
+                        intervention_l2=0.0,
+                        max_static_viol=st_v,
+                        max_dyn_viol=dy_v,
+                        max_dac_viol=dac_v,
+                        min_clearance=min_cl,
+                        min_dyn_clearance=min_dcl,
+                        braking_applied=0.0,
+                        lat_shift_max=0.0,
+                    )
+                results.append(res)
+
+            # 4. Feasibility-, TTC-, Progress-, and Minimum-Intervention Mode Selection
+            scores = np.zeros(K, dtype=np.float64)
+            nom_blocked = corridors[0].blocked_ahead
+            nom_goal_ok = corridors[0].is_goal_connected
+
+            for k in range(K):
+                c = corridors[k]
+                r = results[k]
+                coll_viol = r.max_static_viol + r.max_dyn_viol
+                prog = _route_progress_score(r.trajectory_ego, c)
+
+                s = 0.0
+                s -= self.hcd_cfg.w_coll * coll_viol
+                s -= self.hcd_cfg.w_dac * r.max_dac_viol
+                s += self.hcd_cfg.w_prog * prog
+                s -= self.hcd_cfg.w_int * r.intervention_l2
+                s -= self.hcd_cfg.w_lat_shift * max(0.0, r.lat_shift_max - 0.5)
+                # Penalize tight dynamic gaps (protects TTC during lane changes & overtakes!)
+                if r.min_dyn_clearance < 0.75:
+                    s -= self.hcd_cfg.w_dyn_ttc * (0.75 - max(0.0, r.min_dyn_clearance))
+                s -= self.hcd_cfg.w_brake * r.braking_applied
+
+                # Goal-lane connectivity bonus (drives required lane changes smoothly)
+                if c.is_goal_connected:
+                    s += self.hcd_cfg.w_goal_lane
+                # Preserve nominal learned prior when nominal lane is clear & goal-connected
+                if k == 0 and (not nom_blocked) and nom_goal_ok:
+                    s += self.hcd_cfg.w_nominal_prior
+                # Avoid unnecessary oncoming-lane excursions when current lane is clear
+                if c.is_oncoming_overtake and (not nom_blocked):
+                    s -= self.hcd_cfg.w_oncoming * 3.0
+                elif c.is_oncoming_overtake:
+                    s -= 0.4
+                # Penalize invalid bypass corridors
+                if not c.valid:
+                    s -= 8.0
+                # Hysteresis to prevent frame-to-frame mode oscillation
+                if k == self._prev_mode_idx:
+                    s += self.hcd_cfg.w_hysteresis
+
+                scores[k] = s
+
+            best_k = int(np.argmax(scores))
+            self._prev_mode_idx = best_k
+            best_res = results[best_k]
+
+            # Record compact scientific diagnostics
+            end_xy = ego_trajs[:, 39, :2]
+            lat_spread = float(np.max(end_xy[:, 1]) - np.min(end_xy[:, 1])) if K > 1 else 0.0
+            end_std = float(np.mean(np.std(end_xy, axis=0))) if K > 1 else 0.0
+            self.diagnostics.append(
+                {
+                    "lat_spread_4s": lat_spread,
+                    "end_std_4s": end_std,
+                    "selected_mode": float(best_k),
+                    "cbf_intervened": float(best_res.intervened),
+                    "cbf_int_l2": float(best_res.intervention_l2),
+                    "cbf_braked": float(best_res.braking_applied > 0.0),
+                    "blocked_ahead": float(nom_blocked),
+                    "any_safe": float(
+                        any(
+                            (r.max_static_viol + r.max_dyn_viol + r.max_dac_viol) <= 1e-4
+                            for r in results
+                        )
+                    ),
+                }
+            )
+
+            # Convert [x, y, cos, sin] -> [x, y, heading] -> nuPlan InterpolatedTrajectory
+            best_traj = best_res.trajectory_ego
+            headings = np.arctan2(best_traj[:, 3], best_traj[:, 2])
+            pred_xyh = np.concatenate([best_traj[:, :2], headings[:, None]], axis=-1)
+            states = transform_predictions_to_states(
+                pred_xyh,
+                current_input.history.ego_states,
+                self._future_horizon,
+                self._step_interval,
+            )
+            return InterpolatedTrajectory(states)
+
+    cfg = Config(args_file=str(ckpt_dir / "args.json"), guidance_fn=None)
+    cfg.device = device
+    return HCDDiffusionPlanner(
+        config=cfg,
+        ckpt_path=str(ckpt_dir / "model.pth"),
+        past_trajectory_sampling=TrajectorySampling(num_poses=20, time_horizon=2.0),
+        future_trajectory_sampling=TrajectorySampling(num_poses=80, time_horizon=8.0),
+        enable_ema=True,
+        device=device,
+        hcd_cfg=hcfg,
+        cbf_cfg=scfg,
+    )

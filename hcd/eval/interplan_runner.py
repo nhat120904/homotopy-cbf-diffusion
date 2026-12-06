@@ -18,6 +18,7 @@ from hcd.diffusion.base_planners import (
     build_cached_diffusion_planner,
     build_safe_idm_planner,
 )
+from hcd.diffusion.hcd_planner import build_hcd_planner
 
 warnings.filterwarnings("ignore")
 
@@ -140,6 +141,8 @@ def build_planner_by_name(name: str, ckpt_dir: Path, device: str = "cpu") -> Any
     if name.startswith("dp_best_of_"):
         k = int(name.split("_")[-1])
         return build_best_of_k_diffusion_planner(ckpt_dir=ckpt_dir, num_samples=k, device=device)
+    if name in ("dp_single_cbf", "hcd_no_cbf", "hcd_no_homotopy", "hcd_full"):
+        return build_hcd_planner(ckpt_dir=ckpt_dir, variant=name, device=device)
     raise ValueError(f"Unknown planner name: {name}")
 
 

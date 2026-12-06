@@ -1,25 +1,32 @@
-# Homotopy-CBF-Diffusion (`hcd`)
+# Homotopy-Guided Parallel Diffusion with Contingent Multi-Agent CBF-QP Shielding (`HCD`)
 
-**Homotopy-Guided Parallel Diffusion & Contingent Multi-Agent CBF-QP Shielding for OOD Closed-Loop Autonomous Driving**
+Training-free test-time safe planning framework for frozen `Diffusion-Planner` (ICLR 2025 Oral) on closed-loop Out-of-Distribution (`interPlan`, IROS 2024) and nominal (`nuPlan`) driving benchmarks.
 
-## Motivation & Core Hypothesis
-Pretrained generative driving planners (`Diffusion-Planner`, ICLR 2025 Oral) achieve strong performance (~92–95) on nominal `nuPlan Val14` but suffer severe degradation on interactive out-of-distribution (OOD) closed-loop scenarios (`interPlan`, IROS 2024: construction zones, crashed cars requiring oncoming-lane overtaking, jaywalking pedestrians, dense traffic lane changes).
+## Architecture (3 Synergistic Layers, Zero Retraining)
 
-Inspection of official `Diffusion-Planner` guidance (`collision.py`) reveals four structural bottlenecks:
-1. Guidance is disabled for the first 90% of denoising (`t >= 0.1`), after the topological mode (homotopy class) is already locked in.
-2. Longitudinal acceleration/braking guidance gradients are multiplied by zero (`* 0`), restricting guidance to lateral nudging only.
-3. No drivable-area boundary constraint is enforced.
-4. Safety is evaluated on a single deterministic neighbor sample (`B=1`), ignoring multi-agent contingency.
+1. **Topological Homotopy Corridor Extractor (`hcd/homotopy/corridors.py`)**
+   - Builds $K=4$ topologically distinct corridors (`nominal`, `yield_keep`, `left_corridor`, `right_corridor`) from HD-map lane connectivity (`outgoing_edges`, `adjacent_edges`, `mission_goal`), obstacle blockage detection, and cached drivable-area union polygons.
+2. **Analytic `logSNR`-Calibrated Early-Time Posterior Guidance (`hcd/diffusion/homotopy_sampler.py`)**
+   - Runs the frozen encoder **once** and denoises all $K=4$ joint `(ego, neighbors)` branches in a single batched DPM-Solver++ pass with zero extra NFE and zero PyTorch autograd overhead.
+   - Branch 0 remains strictly unconditional (`lambda_0 = 0`), preserving nominal driving; neighbor channels remain unguided so DiT cross-attention models interactive reactions; final polishing step runs unguided on the learned kinematic manifold.
+3. **Contingent Multi-Agent + Static + 4-Corner Drivable-Area CBF-QP Shield (`hcd/safety/contingent_cbf.py`)**
+   - Combines finite-difference Constant-Velocity contingency, branch-coupled diffusion predictions, and **cross-branch neighbor ensemble uncertainty inflation** (`nbr_ens_std`), plus 3-disk static obstacles and exact 4-corner drivable-area compliance.
+   - Zero-intervention fast path when candidate is already safe; smooth B-spline Lateral CBF-QP + Longitudinal Contingent Braking CBF; TTC-aware minimum-intervention mode selector.
 
-Recent late-2026 baselines (`PlanNudge` Nov 2026, `SafeFlowMatcher` ICLR 2026, `ASAP` Nov 2026, `ECO` 2026) still apply **single-mode local adjustments** and cannot escape OOD topological deadlocks.
+## Quick Commands
 
-## Research Protocol (Problem-First)
-- **Stage 0 (Kill-Test):** Benchmark `IDM`, `Diffusion-Planner (uncond)`, `Diffusion-Planner (official GuidanceWrapper)`, and `Best-of-K Diffusion-Planner` on official `interPlan` (`interplan10`, 8 OOD categories) to diagnose exact failure anatomy & Outcome A (mode selection gap) vs Outcome B (OOD mode collapse).
-- **Stage 1 (Method):** Homotopy Corridor Extraction (`hcd/homotopy/`) → Early-Time Homotopy-Guided Batched Diffusion (`hcd/diffusion/`) → Contingent Multi-Agent CBF-QP Shield & Feasibility-Driven Mode Selection (`hcd/safety/`).
-- **Stage 2 (Ablations & Validation):** Head-to-head on full 80-scenario `interPlan` (`interplan10`) + no-regression verification on nominal `nuPlan mini` (`CLS-NR` & `CLS-R`), explicitly ablating against `Best-of-K`, `Single-Mode CBF-QP`, and `Official GuidanceWrapper`.
-
-## Quickstart
 ```bash
-pip install --no-deps -e .
-python scripts/run_interplan_kill_test.py --per-type 2 --workers 3
+# Unit tests (5/5)
+pytest -v tests/test_homotopy_cbf.py
+
+# 16-scenario stratified interPlan ablation benchmark
+python scripts/run_interplan_kill_test.py \
+  --planners idm dp_uncond dp_guided dp_best_of_4 hcd_no_cbf dp_single_cbf hcd_no_homotopy hcd_full \
+  --per-type 2 --workers 3 --output-dir outputs/interplan_kill_test_16
+
+# Full 80-scenario official interPlan benchmark (1-GPU Colab or CPU)
+DEVICE=cuda WORKERS=4 bash scripts/run_full_interplan80.sh
+
+# Nominal nuPlan closed-loop no-regression check
+python scripts/run_nuplan_nominal_check.py --planners dp_uncond hcd_full --mode reactive --workers 3
 ```

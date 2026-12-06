@@ -151,7 +151,8 @@ def test_early_time_homotopy_wrapper_invariants():
     ns = dpm.NoiseScheduleVP(schedule="linear")
     target = torch.ones((K, 1 + T, 4)) * 2.0
     lambdas = torch.tensor([0.0, 1.5, 2.5, 2.5])
-    wrapper = _HomotopyGuidedDiTWrapper(dit, ns, target, lambdas, t_off=0.22)
+    ood_hold = torch.tensor([0.0, 0.0, 1.0, 0.0])
+    wrapper = _HomotopyGuidedDiTWrapper(dit, ns, target, lambdas, ood_hold_mask=ood_hold, t_off=0.22)
 
     x_in = torch.zeros((K, P, (1 + T) * 4))
     # Early time t = 0.8: Branch 0 untouched, Branch 1..3 ego shifted, neighbors untouched
@@ -160,9 +161,10 @@ def test_early_time_homotopy_wrapper_invariants():
     assert torch.allclose(out_early[:, 1:], torch.zeros_like(out_early[:, 1:]))
     assert float(out_early[2, 0, 1:, :2].mean()) > 0.5
 
-    # Late/denoise_to_zero time t = 0.001 < t_off: Branch 0 and ALL neighbors remain strictly untouched;
-    # guided branches retain proximal homotopy anchor without jumping across classes
+    # Late/denoise_to_zero time t = 0.001 < t_off: Branch 0, in-dist Branch 1/3, and ALL neighbors untouched;
+    # OOD bypass Branch 2 retains proximal homotopy anchor without jumping across classes
     out_late = wrapper(x_in, torch.full((K,), 0.001)).reshape(K, P, 1 + T, 4)
     assert torch.allclose(out_late[0], torch.zeros_like(out_late[0]))
+    assert torch.allclose(out_late[1], torch.zeros_like(out_late[1]))
     assert torch.allclose(out_late[:, 1:], torch.zeros_like(out_late[:, 1:]))
     assert float(out_late[2, 0, 1:, :2].mean()) > 0.2

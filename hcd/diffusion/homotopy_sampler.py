@@ -18,7 +18,7 @@ Key properties:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -36,6 +36,7 @@ class _HomotopyGuidedDiTWrapper(torch.nn.Module):
         noise_schedule: dpm.NoiseScheduleVP,
         target_ego_norm: torch.Tensor,  # (K, 1 + T, 4) normalized ego reference
         guidance_lambdas: torch.Tensor,  # (K,) per-branch guidance strength (0 for nominal)
+        ood_hold_mask: Optional[torch.Tensor] = None,  # (K,) float {0,1}: apply proximal trust-region at t=0.001 only for OOD static-blockage bypasses
         t_off: float = 0.003,
         pos_only_weight: float = 0.85,
     ) -> None:
@@ -45,6 +46,7 @@ class _HomotopyGuidedDiTWrapper(torch.nn.Module):
         self.noise_schedule = noise_schedule
         self.target_ego_norm = target_ego_norm
         self.guidance_lambdas = guidance_lambdas
+        self.ood_hold_mask = ood_hold_mask
         self.t_off = float(t_off)
         self.pos_only_weight = float(pos_only_weight)
 
@@ -59,14 +61,16 @@ class _HomotopyGuidedDiTWrapper(torch.nn.Module):
 
         if t_scalar < self.t_off:
             # Final denoise_to_zero step (t = 0.001, alpha = 0.9999):
-            # Prevent unguided DiT from jumping across homotopy classes back into the blocked lane!
-            # Branch 0 (lam=0) remains 100% untouched; guided branches (lam>0) apply a proximal
-            # homotopy trust-region anchor combining converged x_t and corridor reference.
+            # - For in-distribution maneuvers (nominal, traffic lane changes), let frozen DiT
+            #   perform 100% unguided manifold polish (preserves exact road geometry & DAC=100%).
+            # - For OOD static-blockage bypasses (construction cones, crashed/parked cars),
+            #   apply proximal homotopy trust-region anchor so DiT does not snap back into the obstacle.
+            if self.ood_hold_mask is None or float(self.ood_hold_mask.sum().item()) <= 0.0:
+                return out
+            hold_m = self.ood_hold_mask.to(out.device)  # (K,) in {0, 1}
             x_4 = x.reshape(K, P, T_plus_1, 4)
             ego_tgt = self.target_ego_norm[:, 1:, :].to(out.device)
-            # Small proximal weight keeps DiT's smooth kinematic polish while locking homotopy class
-            w_hold = (lam / (lam + 2.5)).view(K, 1, 1)  # 0.0 for lam=0; ~0.68 for lam=5.5
-            # Blend DiT polish with converged homotopy iterate (and corridor anchor)
+            w_hold = (hold_m * (lam / (lam + 2.5))).view(K, 1, 1)
             ego_anchored = 0.65 * x_4[:, 0, 1:, :] + 0.35 * ego_tgt
             out_4[:, 0, 1:, :2] = (1.0 - w_hold) * out_4[:, 0, 1:, :2] + w_hold * ego_anchored[..., :2]
             out_4[:, 0, 1:, 2:] = (1.0 - w_hold * 0.7) * out_4[:, 0, 1:, 2:] + (w_hold * 0.7) * ego_anchored[..., 2:]
@@ -158,11 +162,17 @@ def sample_homotopy_parallel_diffusion(
         lambdas = torch.tensor(
             [float(c.guidance_strength) for c in corridors], dtype=torch.float32, device=device
         )
+        ood_hold = torch.tensor(
+            [1.0 if (c.blocked_ahead and c.is_oncoming_overtake and c.valid) else 0.0 for c in corridors],
+            dtype=torch.float32,
+            device=device,
+        )
         wrapped_dit: torch.nn.Module = _HomotopyGuidedDiTWrapper(
             dit=dec.dit,
             noise_schedule=noise_schedule,
             target_ego_norm=target_ego_norm,
             guidance_lambdas=lambdas,
+            ood_hold_mask=ood_hold,
             t_off=t_off,
         )
     else:

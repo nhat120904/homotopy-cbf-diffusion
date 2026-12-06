@@ -50,25 +50,34 @@ class _HomotopyGuidedDiTWrapper(torch.nn.Module):
 
     def forward(self, x: torch.Tensor, t: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         out = self.dit(x, t, **kwargs)  # (K, P, (1+T)*4)
-        # Apply sub-linear sigma_t^0.5 annealed guidance across t >= t_off;
-        # final denoise_to_zero step (t < t_off) is strictly unguided for kinematic polish.
         t_scalar = float(t.reshape(-1)[0].item())
-        if t_scalar < self.t_off:
-            return out
 
         K, P, D = out.shape
         T_plus_1 = D // 4
         out_4 = out.reshape(K, P, T_plus_1, 4).clone()
+        lam = self.guidance_lambdas.to(out.device)  # (K,)
+
+        if t_scalar < self.t_off:
+            # Final denoise_to_zero step (t = 0.001, alpha = 0.9999):
+            # Prevent unguided DiT from jumping across homotopy classes back into the blocked lane!
+            # Branch 0 (lam=0) remains 100% untouched; guided branches (lam>0) apply a proximal
+            # homotopy trust-region anchor combining converged x_t and corridor reference.
+            x_4 = x.reshape(K, P, T_plus_1, 4)
+            ego_tgt = self.target_ego_norm[:, 1:, :].to(out.device)
+            # Small proximal weight keeps DiT's smooth kinematic polish while locking homotopy class
+            w_hold = (lam / (lam + 2.5)).view(K, 1, 1)  # 0.0 for lam=0; ~0.68 for lam=5.5
+            # Blend DiT polish with converged homotopy iterate (and corridor anchor)
+            ego_anchored = 0.65 * x_4[:, 0, 1:, :] + 0.35 * ego_tgt
+            out_4[:, 0, 1:, :2] = (1.0 - w_hold) * out_4[:, 0, 1:, :2] + w_hold * ego_anchored[..., :2]
+            out_4[:, 0, 1:, 2:] = (1.0 - w_hold * 0.7) * out_4[:, 0, 1:, 2:] + (w_hold * 0.7) * ego_anchored[..., 2:]
+            return out_4.reshape(K, P, D)
 
         sigma_t = self.noise_schedule.marginal_std(t[:1]).to(out.device)
         sig_sqrt = float(torch.sqrt(torch.clamp(sigma_t, min=1e-6)).item())
 
-        # logSNR-calibrated sub-linear posterior weight: holds homotopy basin through mid-late steps
-        # while smoothly annealing toward 0 before final manifold polish.
-        lam = self.guidance_lambdas.to(out.device)  # (K,)
+        # logSNR-calibrated sub-linear posterior weight across DPM-Solver++ steps
         gamma = (lam * sig_sqrt) / (lam * sig_sqrt + 1.0)  # (K,)
-        ramp = min(1.0, (t_scalar - self.t_off) / max(0.012, 1e-3))
-        gamma = (gamma * ramp).view(K, 1, 1)  # (K, 1, 1)
+        gamma = gamma.view(K, 1, 1)  # (K, 1, 1)
 
         # Anchor ego future steps [1:] toward homotopy corridor target; keep step 0 and all neighbors untouched
         ego_pred = out_4[:, 0, 1:, :]  # (K, T, 4)

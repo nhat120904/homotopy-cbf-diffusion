@@ -160,6 +160,9 @@ def test_early_time_homotopy_wrapper_invariants():
     assert torch.allclose(out_early[:, 1:], torch.zeros_like(out_early[:, 1:]))
     assert float(out_early[2, 0, 1:, :2].mean()) > 0.5
 
-    # Late time t = 0.15 < t_off: ALL branches strictly untouched
-    out_late = wrapper(x_in, torch.full((K,), 0.15)).reshape(K, P, 1 + T, 4)
-    assert torch.allclose(out_late, torch.zeros_like(out_late))
+    # Late/denoise_to_zero time t = 0.001 < t_off: Branch 0 and ALL neighbors remain strictly untouched;
+    # guided branches retain proximal homotopy anchor without jumping across classes
+    out_late = wrapper(x_in, torch.full((K,), 0.001)).reshape(K, P, 1 + T, 4)
+    assert torch.allclose(out_late[0], torch.zeros_like(out_late[0]))
+    assert torch.allclose(out_late[:, 1:], torch.zeros_like(out_late[:, 1:]))
+    assert float(out_late[2, 0, 1:, :2].mean()) > 0.2

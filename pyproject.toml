@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "homotopy-cbf-diffusion"
+version = "0.1.0"
+description = "Homotopy-Guided Parallel Diffusion & Contingent Multi-Agent CBF-QP Shielding for Closed-Loop Autonomous Driving"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.23,<2",
+    "scipy>=1.10,<1.14",
+    "pandas>=1.5",
+    "pyyaml>=6.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["hcd*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+outputs/*/m_tmp/
+outputs/*/main_tmp/
+.DS_Store

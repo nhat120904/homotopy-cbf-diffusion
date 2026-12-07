@@ -39,10 +39,12 @@ from hcd.safety.contingent_cbf import (
 class HCDConfig:
     """Configuration for Homotopy-Guided Parallel Diffusion + Contingent CBF-QP."""
 
-    mode_variant: str = "hcd_full"  # "dp_single_cbf" | "hcd_no_cbf" | "hcd_no_homotopy" | "hcd_full"
+    mode_variant: str = "hcd_full"  # "dp_single_cbf" | "hcd_no_cbf" | "hcd_no_homotopy" | "hcd_full" | "dp_high_noise_cbf" | "dp_pdm_offset_cbf" | "dp_corridor_direct_cbf"
     enable_homotopy: bool = True
     enable_cbf: bool = True
     single_mode_only: bool = False
+    high_noise_scale: Optional[float] = None
+    posthoc_proposal_mode: Optional[str] = None  # None | "pdm_offset" | "corridor_direct"
     t_off: float = 0.003
     diffusion_steps: int = 10
     warm_start_alpha: float = 0.25
@@ -113,6 +115,33 @@ def build_hcd_planner(
             enable_homotopy=True,
             enable_cbf=True,
             single_mode_only=False,
+        )
+    elif variant == "dp_high_noise_cbf":
+        # B1 Ablation 1: Unguided K=4 with inflated latent noise temperature (sigma=1.25 on k>=1) + exact same Shield & Selector
+        hcfg = HCDConfig(
+            mode_variant=variant,
+            enable_homotopy=False,
+            enable_cbf=True,
+            single_mode_only=False,
+            high_noise_scale=1.25,
+        )
+    elif variant == "dp_pdm_offset_cbf":
+        # B1 Ablation 2: 1-sample Diffusion-Planner + PDM-style post-hoc lateral/speed offsets (+-2.8m, brake) + exact same Shield & Selector
+        hcfg = HCDConfig(
+            mode_variant=variant,
+            enable_homotopy=False,
+            enable_cbf=True,
+            single_mode_only=False,
+            posthoc_proposal_mode="pdm_offset",
+        )
+    elif variant == "dp_corridor_direct_cbf":
+        # B1 Ablation 3 (Steelman): Branch 0 = Diffusion-Planner, Branches 1..3 = raw HD-map corridor references (NO diffusion denoising!) + exact same Shield & Selector
+        hcfg = HCDConfig(
+            mode_variant=variant,
+            enable_homotopy=False,
+            enable_cbf=True,
+            single_mode_only=False,
+            posthoc_proposal_mode="corridor_direct",
         )
     else:
         raise ValueError(f"Unknown HCD variant: {variant}")
@@ -191,18 +220,64 @@ def build_hcd_planner(
                 inputs = self.planner_input_to_model_inputs(current_input)
                 norm_inputs = self.observation_normalizer(inputs)
                 enc_out = self._planner.encoder(norm_inputs)
-                ego_trajs, nbr_trajs, hcdp_triggers = sample_homotopy_parallel_diffusion(
-                    decoder=self._planner.decoder,
-                    encoder_outputs=enc_out,
-                    norm_inputs=norm_inputs,
-                    corridors=corridors,
-                    obstacle_xyr_ego=obstacles.static_disks,
-                    t_off=self.hcd_cfg.t_off,
-                    diffusion_steps=self.hcd_cfg.diffusion_steps,
-                    warm_start_alpha=self.hcd_cfg.warm_start_alpha,
-                    enable_homotopy_guidance=self.hcd_cfg.enable_homotopy,
-                    seed=step_seed,
-                )
+                if self.hcd_cfg.posthoc_proposal_mode is not None:
+                    # B1 post-hoc baselines: run frozen Diffusion-Planner ONCE (K=1), then synthesize K=4 candidates
+                    ego0_arr, nbr0_arr, hcdp_triggers = sample_homotopy_parallel_diffusion(
+                        decoder=self._planner.decoder,
+                        encoder_outputs=enc_out,
+                        norm_inputs=norm_inputs,
+                        corridors=corridors[:1],
+                        obstacle_xyr_ego=None,
+                        t_off=self.hcd_cfg.t_off,
+                        diffusion_steps=self.hcd_cfg.diffusion_steps,
+                        warm_start_alpha=0.0,
+                        enable_homotopy_guidance=False,
+                        seed=step_seed,
+                    )
+                    base_ego = ego0_arr[0]  # (80, 4)
+                    K = len(corridors)
+                    nbr_trajs = np.repeat(nbr0_arr, K, axis=0)
+                    if self.hcd_cfg.posthoc_proposal_mode == "corridor_direct":
+                        # Branch 0 = unconditional DP; Branches 1..3 = raw HD-map corridor references directly
+                        ego_trajs = np.stack(
+                            [base_ego] + [c.reference_ego[: base_ego.shape[0]].copy() for c in corridors[1:]],
+                            axis=0,
+                        )
+                    else:
+                        # PDM-style post-hoc lateral/braking offsets on top of nominal DP trajectory
+                        from hcd.safety.contingent_cbf import (
+                            _recompute_headings,
+                            _retime_trajectory_longitudinal,
+                        )
+
+                        v0_cur = float(ego_state.dynamic_car_state.speed)
+                        t_yield = _retime_trajectory_longitudinal(
+                            base_ego, v0=v0_cur, decel_rate=2.0, hold_steps=30, cfg=self.cbf_cfg, speed_limit=corridors[0].speed_limit
+                        )
+                        # Smooth quintic lateral shifts (+2.8m left, -2.8m right) starting cleanly at (0, 0)
+                        cs = base_ego[:, 2:4]
+                        cs = cs / np.maximum(np.linalg.norm(cs, axis=-1, keepdims=True), 1e-6)
+                        left_n = np.stack([-cs[:, 1], cs[:, 0]], axis=-1)
+                        s_est = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(base_ego[:, 0]), np.diff(base_ego[:, 1])))])
+                        u = np.clip(s_est / 18.0, 0.0, 1.0)
+                        ramp = u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+                        t_left = _recompute_headings(base_ego[:, :2] + (2.8 * ramp)[:, None] * left_n)
+                        t_right = _recompute_headings(base_ego[:, :2] - (2.8 * ramp)[:, None] * left_n)
+                        ego_trajs = np.stack([base_ego, t_yield, t_left, t_right][:K], axis=0)
+                else:
+                    ego_trajs, nbr_trajs, hcdp_triggers = sample_homotopy_parallel_diffusion(
+                        decoder=self._planner.decoder,
+                        encoder_outputs=enc_out,
+                        norm_inputs=norm_inputs,
+                        corridors=corridors,
+                        obstacle_xyr_ego=obstacles.static_disks,
+                        t_off=self.hcd_cfg.t_off,
+                        diffusion_steps=self.hcd_cfg.diffusion_steps,
+                        warm_start_alpha=self.hcd_cfg.warm_start_alpha,
+                        enable_homotopy_guidance=self.hcd_cfg.enable_homotopy,
+                        seed=step_seed,
+                        high_noise_scale=self.hcd_cfg.high_noise_scale,
+                    )
 
             K = len(corridors)
             Pn = nbr_trajs.shape[1]

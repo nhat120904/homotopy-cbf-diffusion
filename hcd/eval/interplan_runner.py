@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures as cf
+import multiprocessing as mp
 import os
 import time
 import warnings
@@ -141,7 +142,15 @@ def build_planner_by_name(name: str, ckpt_dir: Path, device: str = "cpu") -> Any
     if name.startswith("dp_best_of_"):
         k = int(name.split("_")[-1])
         return build_best_of_k_diffusion_planner(ckpt_dir=ckpt_dir, num_samples=k, device=device)
-    if name in ("dp_single_cbf", "hcd_no_cbf", "hcd_no_homotopy", "hcd_full"):
+    if name in (
+        "dp_single_cbf",
+        "hcd_no_cbf",
+        "hcd_no_homotopy",
+        "hcd_full",
+        "dp_high_noise_cbf",
+        "dp_pdm_offset_cbf",
+        "dp_corridor_direct_cbf",
+    ):
         return build_hcd_planner(ckpt_dir=ckpt_dir, variant=name, device=device)
     raise ValueError(f"Unknown planner name: {name}")
 
@@ -315,8 +324,10 @@ def run_interplan_benchmark(
         os.environ[k] = "1"
 
     all_rows: List[Dict[str, Any]] = []
+    mp_ctx = mp.get_context("spawn") if device == "cuda" else None
     with cf.ProcessPoolExecutor(
         max_workers=workers,
+        mp_context=mp_ctx,
         initializer=_init_worker,
         initargs=(
             str(data_root),

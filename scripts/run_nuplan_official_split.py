@@ -16,9 +16,12 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
+import gc
 import io
 import json
+import multiprocessing as mp
 import os
+import shutil
 import sqlite3
 import tempfile
 import time
@@ -134,20 +137,52 @@ def _compute_nuplan_weighted_score(scores: Dict[str, float]) -> float:
     return float(mult * (v_sum / w_sum) * 100.0) if w_sum > 0 else 0.0
 
 
-def _evaluate_db_chunk(
-    db_files: List[Path],
-    matched_tokens: List[str],
+_NUPLAN_WORKER: Dict[str, Any] = {}
+
+
+def _init_nuplan_worker(
+    maps_root_s: str,
+    ckpt_dir_s: str,
     scenario_types: List[str],
-    maps_root: Path,
-    ckpt_dir: Path,
-    planners: List[str],
     mode: str,
     device: str,
-    done_keys: Set[Tuple[str, str]],
-) -> List[Dict[str, Any]]:
-    """Evaluate all `(token, planner)` pairs in a local `.db` chunk using official nuPlan Simulation."""
-    import nuplan
+) -> None:
+    for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+        os.environ[k] = "1"
     import torch
+
+    torch.set_num_threads(1)
+    _NUPLAN_WORKER["maps_root"] = Path(maps_root_s)
+    _NUPLAN_WORKER["ckpt_dir"] = Path(ckpt_dir_s)
+    _NUPLAN_WORKER["scenario_types"] = list(scenario_types)
+    _NUPLAN_WORKER["mode"] = mode
+    _NUPLAN_WORKER["device"] = device
+    _NUPLAN_WORKER["planners"] = {}
+    _NUPLAN_WORKER["last_db_key"] = None
+    _NUPLAN_WORKER["last_tmp_dir"] = None
+    _NUPLAN_WORKER["last_cfg"] = None
+    _NUPLAN_WORKER["last_scs"] = {}
+    _NUPLAN_WORKER["last_engines"] = {}
+
+
+def _cleanup_worker_db_cache() -> None:
+    _NUPLAN_WORKER["last_scs"] = {}
+    _NUPLAN_WORKER["last_engines"] = {}
+    _NUPLAN_WORKER["last_cfg"] = None
+    _NUPLAN_WORKER["last_db_key"] = None
+    old_tmp = _NUPLAN_WORKER.get("last_tmp_dir")
+    if old_tmp and os.path.isdir(old_tmp):
+        shutil.rmtree(old_tmp, ignore_errors=True)
+    _NUPLAN_WORKER["last_tmp_dir"] = None
+    gc.collect()
+
+
+def _eval_nuplan_token_task(
+    task: Tuple[str, Tuple[str, ...], str, str, int],
+) -> Optional[Dict[str, Any]]:
+    """Evaluate a single `(db_path, token, planner)` task inside a persistent worker."""
+    db_path_s, db_tokens, token, pname, chunk_id = task
+    import nuplan
     from hydra import compose, initialize_config_dir
     from hydra.core.global_hydra import GlobalHydra
     from hydra.utils import instantiate
@@ -159,36 +194,43 @@ def _evaluate_db_chunk(
     from nuplan.planning.simulation.simulation_setup import SimulationSetup
     from nuplan.planning.utils.multithreading.worker_sequential import Sequential
 
-    torch.set_num_threads(2 if device == "cpu" else 1)
-    with tempfile.TemporaryDirectory(prefix="nuplan_chunk_") as tmp_dir:
+    db_key = (db_path_s, chunk_id)
+    if _NUPLAN_WORKER.get("last_db_key") != db_key:
+        _cleanup_worker_db_cache()
+        tmp_dir = tempfile.mkdtemp(prefix=f"nuplan_w{os.getpid()}_")
+        _NUPLAN_WORKER["last_tmp_dir"] = tmp_dir
         GlobalHydra.instance().clear()
         nuplan_root = Path(nuplan.__file__).resolve().parent
         cfg_dir = str(nuplan_root / "planning" / "script" / "config" / "simulation")
         sim_cfg = (
-            "closed_loop_reactive_agents" if mode == "reactive" else "closed_loop_nonreactive_agents"
+            "closed_loop_reactive_agents"
+            if _NUPLAN_WORKER["mode"] == "reactive"
+            else "closed_loop_nonreactive_agents"
         )
-        os.environ["NUPLAN_DATA_ROOT"] = str(db_files[0].parent)
+        db_path = Path(db_path_s)
+        maps_root = _NUPLAN_WORKER["maps_root"]
+        os.environ["NUPLAN_DATA_ROOT"] = str(db_path.parent)
         os.environ["NUPLAN_MAPS_ROOT"] = str(maps_root)
 
         overrides = [
             f"+simulation={sim_cfg}",
             "scenario_builder=nuplan",
             "scenario_filter=all_scenarios",
-            f"scenario_filter.scenario_tokens=[{','.join(matched_tokens)}]",
+            f"scenario_filter.scenario_tokens=[{','.join(db_tokens)}]",
             "scenario_filter.remove_invalid_goals=true",
             "scenario_filter.shuffle=false",
             "worker=sequential",
             f"output_dir={tmp_dir}",
-            f"scenario_builder.data_root={str(db_files[0].parent)}",
+            f"scenario_builder.data_root={str(db_path.parent)}",
             f"scenario_builder.map_root={str(maps_root.resolve())}",
-            f"scenario_builder.db_files=[{','.join(str(p) for p in db_files)}]",
+            f"scenario_builder.db_files=[{str(db_path)}]",
         ]
-        if scenario_types:
-            overrides.append(f"scenario_filter.scenario_types=[{','.join(scenario_types)}]")
-
+        if _NUPLAN_WORKER["scenario_types"]:
+            overrides.append(
+                f"scenario_filter.scenario_types=[{','.join(_NUPLAN_WORKER['scenario_types'])}]"
+            )
         with initialize_config_dir(version_base="1.1", config_dir=cfg_dir):
             cfg = compose(config_name="default_simulation", overrides=overrides)
-
         sf = DistributedScenarioFilter(
             cfg=cfg,
             worker=Sequential(),
@@ -199,66 +241,109 @@ def _evaluate_db_chunk(
             distributed_mode=DistributedMode[cfg.distributed_mode],
         )
         scs = sf.get_scenarios()
-        if not scs:
-            return []
-        engines = build_metrics_engines(cfg=cfg, scenarios=scs)
+        _NUPLAN_WORKER["last_cfg"] = cfg
+        _NUPLAN_WORKER["last_scs"] = {sc.token.lower(): sc for sc in scs}
+        _NUPLAN_WORKER["last_engines"] = build_metrics_engines(cfg=cfg, scenarios=scs) if scs else {}
+        _NUPLAN_WORKER["last_db_key"] = db_key
 
-        rows: List[Dict[str, Any]] = []
+    sc = _NUPLAN_WORKER["last_scs"].get(token.lower())
+    if sc is None:
+        return None
+    cfg = _NUPLAN_WORKER["last_cfg"]
+    engines = _NUPLAN_WORKER["last_engines"]
+
+    if pname not in _NUPLAN_WORKER["planners"]:
+        _NUPLAN_WORKER["planners"][pname] = build_planner_by_name(
+            pname, ckpt_dir=_NUPLAN_WORKER["ckpt_dir"], device=_NUPLAN_WORKER["device"]
+        )
+    planner = _NUPLAN_WORKER["planners"][pname]
+
+    setup = SimulationSetup(
+        time_controller=instantiate(cfg.simulation_time_controller, scenario=sc),
+        observations=instantiate(cfg.observation, scenario=sc),
+        ego_controller=instantiate(cfg.ego_controller, scenario=sc),
+        scenario=sc,
+    )
+    sim = Simulation(
+        simulation_setup=setup,
+        callback=MultiCallback([]),
+        simulation_history_buffer_duration=cfg.simulation_history_buffer_duration,
+    )
+    runner = SimulationRunner(sim, planner)
+    t0 = time.perf_counter()
+    report = runner.run()
+    wall_s = time.perf_counter() - t0
+    if not report.succeeded:
+        return {
+            "token": sc.token,
+            "log_name": sc.log_name,
+            "scenario_type": sc.scenario_type,
+            "planner": pname,
+            "score": 0.0,
+            "error": str(report.error_message)[:200],
+            "wall_s": wall_s,
+        }
+    mres = engines[sc.scenario_type].compute_metric_results(history=sim.history, scenario=sc)
+    scores: Dict[str, float] = {}
+    for mname, slist in mres.items():
+        for st in slist or []:
+            if getattr(st, "metric_score", None) is not None:
+                scores[mname] = float(st.metric_score)
+                break
+    row: Dict[str, Any] = {
+        "token": sc.token,
+        "log_name": sc.log_name,
+        "scenario_type": sc.scenario_type,
+        "planner": pname,
+        "score": _compute_nuplan_weighted_score(scores),
+        "error": "",
+        "wall_s": wall_s,
+        **scores,
+    }
+    if hasattr(planner, "summary_diagnostics"):
+        row.update(planner.summary_diagnostics())
+    return row
+
+
+def _evaluate_db_chunk(
+    db_to_tokens: List[Tuple[Path, List[str]]],
+    scenario_types: List[str],
+    maps_root: Path,
+    ckpt_dir: Path,
+    planners: List[str],
+    mode: str,
+    device: str,
+    done_keys: Set[Tuple[str, str]],
+    pool: Optional[cf.ProcessPoolExecutor],
+    chunk_id: int,
+) -> List[Dict[str, Any]]:
+    """Evaluate all `(token, planner)` pairs in a local `.db` chunk using 1 or N workers."""
+    tasks: List[Tuple[str, Tuple[str, ...], str, str, int]] = []
+    for db_path, toks in db_to_tokens:
+        toks_tuple = tuple(toks)
         for pname in planners:
-            todo = [sc for sc in scs if (sc.token, pname) not in done_keys]
-            if not todo:
-                continue
-            planner = build_planner_by_name(pname, ckpt_dir=ckpt_dir, device=device)
-            for sc in todo:
-                setup = SimulationSetup(
-                    time_controller=instantiate(cfg.simulation_time_controller, scenario=sc),
-                    observations=instantiate(cfg.observation, scenario=sc),
-                    ego_controller=instantiate(cfg.ego_controller, scenario=sc),
-                    scenario=sc,
-                )
-                sim = Simulation(
-                    simulation_setup=setup,
-                    callback=MultiCallback([]),
-                    simulation_history_buffer_duration=cfg.simulation_history_buffer_duration,
-                )
-                runner = SimulationRunner(sim, planner)
-                t0 = time.perf_counter()
-                report = runner.run()
-                wall_s = time.perf_counter() - t0
-                if not report.succeeded:
-                    rows.append(
-                        {
-                            "token": sc.token,
-                            "log_name": sc.log_name,
-                            "scenario_type": sc.scenario_type,
-                            "planner": pname,
-                            "score": 0.0,
-                            "error": str(report.error_message)[:200],
-                            "wall_s": wall_s,
-                        }
-                    )
-                    continue
-                mres = engines[sc.scenario_type].compute_metric_results(history=sim.history, scenario=sc)
-                scores: Dict[str, float] = {}
-                for mname, slist in mres.items():
-                    for st in slist or []:
-                        if getattr(st, "metric_score", None) is not None:
-                            scores[mname] = float(st.metric_score)
-                            break
-                row: Dict[str, Any] = {
-                    "token": sc.token,
-                    "log_name": sc.log_name,
-                    "scenario_type": sc.scenario_type,
-                    "planner": pname,
-                    "score": _compute_nuplan_weighted_score(scores),
-                    "error": "",
-                    "wall_s": wall_s,
-                    **scores,
-                }
-                if hasattr(planner, "summary_diagnostics"):
-                    row.update(planner.summary_diagnostics())
-                rows.append(row)
-        return rows
+            for t in toks:
+                if (t.lower(), pname) not in done_keys:
+                    tasks.append((str(db_path), toks_tuple, t.lower(), pname, chunk_id))
+    if not tasks:
+        return []
+
+    rows: List[Dict[str, Any]] = []
+    if pool is None:
+        if not _NUPLAN_WORKER:
+            _init_nuplan_worker(str(maps_root), str(ckpt_dir), scenario_types, mode, device)
+        for task in tasks:
+            r = _eval_nuplan_token_task(task)
+            if r is not None:
+                rows.append(r)
+        _cleanup_worker_db_cache()
+    else:
+        futs = [pool.submit(_eval_nuplan_token_task, t) for t in tasks]
+        for fut in cf.as_completed(futs):
+            r = fut.result()
+            if r is not None:
+                rows.append(r)
+    return rows
 
 
 def main() -> None:
@@ -270,15 +355,23 @@ def main() -> None:
     ap.add_argument("--maps-root", type=Path, default=Path.home() / "nuplan_workspace/dataset/maps/nuplan-maps-v1.0")
     ap.add_argument("--ckpt-dir", type=Path, default=Path.home() / "nuplan_workspace/checkpoints/diffusion_planner")
     ap.add_argument("--local-db-dir", type=Path, default=None, help="Optional directory if full split DBs are already local")
-    ap.add_argument("--chunk-size", type=int, default=20, help="Number of .db files per streamed chunk (~2.2 GB)")
+    ap.add_argument("--chunk-size", type=int, default=25, help="Number of .db files per streamed chunk (~2.8 GB)")
+    ap.add_argument("--workers", type=int, default=4, help="Parallel simulation workers (use 8 on Colab Pro)")
     ap.add_argument("--max-scenarios", type=int, default=0, help="Stop early once >= N official scenarios evaluated (0=all)")
     ap.add_argument("--device", default="cuda", choices=["cpu", "cuda"])
     ap.add_argument("--output-dir", type=Path, required=True)
     args = ap.parse_args()
 
+    for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+        os.environ[k] = "1"
+
     args.output_dir.mkdir(parents=True, exist_ok=True)
     stypes, target_tokens = _load_split_spec(args.split, args.dp_repo)
-    print(f"[{args.split}] Loaded {len(target_tokens)} official scenario tokens across {len(stypes)} types", flush=True)
+    print(
+        f"[{args.split}] Loaded {len(target_tokens)} official tokens across {len(stypes)} types | "
+        f"workers={args.workers} | device={args.device} | chunk={args.chunk_size}",
+        flush=True,
+    )
 
     csv_path = args.output_dir / f"nuplan_{args.split}_{args.mode}.csv"
     manifest_path = args.output_dir / f"{args.split}_manifest.json"
@@ -292,127 +385,178 @@ def main() -> None:
         done_keys = {(str(r["token"]).lower(), str(r["planner"])) for r in done_rows}
         print(f"[RESUME] Loaded {len(done_rows)} completed (token, planner) rows from {csv_path.name}", flush=True)
 
-    # Local directory fast path if user already unpacked val/test split locally
-    if args.local_db_dir is not None and args.local_db_dir.exists():
-        local_dbs = sorted(args.local_db_dir.rglob("*.db"))
-        matched_dbs, matched_toks = [], []
-        for db in local_dbs:
-            toks = manifest.get(db.name)
-            if toks is None:
-                toks = _find_matching_tokens_in_db(db, target_tokens)
-                manifest[db.name] = toks
-            if toks:
-                matched_dbs.append(db)
-                matched_toks.extend(toks)
-        manifest_path.write_text(json.dumps(manifest, indent=1))
-        print(f"[LOCAL] Found {len(matched_toks)} tokens in {len(matched_dbs)} local .db files", flush=True)
-        for i in range(0, len(matched_dbs), args.chunk_size):
-            total_eval = len({t for t, p in done_keys if p == args.planners[0]})
-            if args.max_scenarios > 0 and total_eval >= args.max_scenarios:
-                break
-            chunk = matched_dbs[i : i + args.chunk_size]
-            ctoks = [t for db in chunk for t in manifest[db.name]]
-            if args.max_scenarios > 0:
-                ctoks = ctoks[: max(1, args.max_scenarios - total_eval)]
-            new_rows = _evaluate_db_chunk(chunk, ctoks, stypes, args.maps_root, args.ckpt_dir, args.planners, args.mode, args.device, done_keys)
-            if new_rows:
-                done_rows.extend(new_rows)
-                for r in new_rows:
-                    done_keys.add((str(r["token"]).lower(), str(r["planner"])))
-                pd.DataFrame(done_rows).to_csv(csv_path, index=False)
-    else:
-        # Streaming chunked HTTP-Range evaluation directly from Motional S3 (~2.2 GB peak disk!)
-        zip_url = SPLIT_CONFIG[args.split]["zip_url"]
-        print(f"[STREAM] Opening S3 zip index: {zip_url}", flush=True)
-        with zipfile.ZipFile(io.BufferedReader(HttpRangeFile(zip_url), buffer_size=4 * 1024 * 1024)) as zf:
-            all_entries = sorted(n for n in zf.namelist() if n.endswith(".db"))
-            print(f"[STREAM] {len(all_entries)} total .db logs in archive; streaming in chunks of {args.chunk_size}", flush=True)
+    pool: Optional[cf.ProcessPoolExecutor] = None
+    if args.workers > 1:
+        pool = cf.ProcessPoolExecutor(
+            max_workers=args.workers,
+            mp_context=mp.get_context("spawn"),
+            initializer=_init_nuplan_worker,
+            initargs=(str(args.maps_root), str(args.ckpt_dir), stypes, args.mode, args.device),
+        )
 
-            total_eval_tokens = len({t for t, p in done_keys if p == args.planners[0]})
-            with tempfile.TemporaryDirectory(prefix="nuplan_s3_chunk_") as work_tmp:
-                work_dir = Path(work_tmp)
-                for c_idx in range(0, len(all_entries), args.chunk_size):
-                    if args.max_scenarios > 0 and total_eval_tokens >= args.max_scenarios:
-                        print(f"[DONE] Reached --max-scenarios={args.max_scenarios}", flush=True)
-                        break
-                    chunk_entries = all_entries[c_idx : c_idx + args.chunk_size]
-                    # Skip entries already known from manifest to have 0 tokens OR all (token, planner) done
-                    entries_to_fetch = []
-                    for entry in chunk_entries:
-                        name = Path(entry).name
-                        if name in manifest:
-                            toks = manifest[name]
-                            if not toks:
-                                continue
-                            if all((t, p) in done_keys for t in toks for p in args.planners):
-                                continue
-                        entries_to_fetch.append(entry)
-
-                    if not entries_to_fetch:
-                        continue
-
-                    t_dl = time.perf_counter()
-                    matched_dbs: List[Path] = []
-                    matched_toks: List[str] = []
-                    downloaded_paths: List[Path] = []
-                    for entry in entries_to_fetch:
-                        fname = Path(entry).name
-                        dst = work_dir / fname
-                        with zf.open(entry) as src, open(dst, "wb") as out_f:
-                            while True:
-                                buf = src.read(4 * 1024 * 1024)
-                                if not buf:
-                                    break
-                                out_f.write(buf)
-                        downloaded_paths.append(dst)
-                        toks = manifest.get(fname)
-                        if toks is None:
-                            toks = _find_matching_tokens_in_db(dst, target_tokens)
-                            manifest[fname] = toks
-                        if toks:
-                            matched_dbs.append(dst)
-                            matched_toks.extend(toks)
-                        else:
-                            dst.unlink(missing_ok=True)
-                    manifest_path.write_text(json.dumps(manifest, indent=1))
+    try:
+        # Local directory fast path if user already unpacked val/test split locally
+        if args.local_db_dir is not None and args.local_db_dir.exists():
+            local_dbs = sorted(args.local_db_dir.rglob("*.db"))
+            matched_pairs: List[Tuple[Path, List[str]]] = []
+            for db in local_dbs:
+                toks = manifest.get(db.name)
+                if toks is None:
+                    toks = _find_matching_tokens_in_db(db, target_tokens)
+                    manifest[db.name] = toks
+                if toks:
+                    matched_pairs.append((db, toks))
+            manifest_path.write_text(json.dumps(manifest, indent=1))
+            total_toks = sum(len(t) for _, t in matched_pairs)
+            print(f"[LOCAL] Found {total_toks} tokens in {len(matched_pairs)} local .db files", flush=True)
+            for c_idx in range(0, len(matched_pairs), args.chunk_size):
+                total_eval = len({t for t, p in done_keys if p == args.planners[0]})
+                if args.max_scenarios > 0 and total_eval >= args.max_scenarios:
+                    break
+                chunk_pairs = matched_pairs[c_idx : c_idx + args.chunk_size]
+                if args.max_scenarios > 0:
+                    rem = max(1, args.max_scenarios - total_eval)
+                    trimmed: List[Tuple[Path, List[str]]] = []
+                    for db, toks in chunk_pairs:
+                        if rem <= 0:
+                            break
+                        take = toks[:rem]
+                        trimmed.append((db, take))
+                        rem -= len(take)
+                    chunk_pairs = trimmed
+                t_sim = time.perf_counter()
+                new_rows = _evaluate_db_chunk(
+                    chunk_pairs,
+                    stypes,
+                    args.maps_root,
+                    args.ckpt_dir,
+                    args.planners,
+                    args.mode,
+                    args.device,
+                    done_keys,
+                    pool,
+                    chunk_id=c_idx,
+                )
+                if new_rows:
+                    done_rows.extend(new_rows)
+                    for r in new_rows:
+                        done_keys.add((str(r["token"]).lower(), str(r["planner"])))
+                    pd.DataFrame(done_rows).to_csv(csv_path, index=False)
                     print(
-                        f"  [Chunk {c_idx//args.chunk_size + 1:3d}] fetched {len(entries_to_fetch)} DBs in "
-                        f"{time.perf_counter()-t_dl:.1f}s -> matched {len(matched_toks)} tokens in {len(matched_dbs)} DBs",
+                        f"  [LOCAL Chunk {c_idx//args.chunk_size + 1}] {len(new_rows)} runs in {time.perf_counter()-t_sim:.1f}s",
                         flush=True,
                     )
+        else:
+            # Streaming chunked HTTP-Range evaluation directly from Motional S3 (~2.8 GB peak disk!)
+            zip_url = SPLIT_CONFIG[args.split]["zip_url"]
+            print(f"[STREAM] Opening S3 zip index: {zip_url}", flush=True)
+            with zipfile.ZipFile(io.BufferedReader(HttpRangeFile(zip_url), buffer_size=4 * 1024 * 1024)) as zf:
+                all_entries = sorted(n for n in zf.namelist() if n.endswith(".db"))
+                print(
+                    f"[STREAM] {len(all_entries)} total .db logs in archive; streaming in chunks of {args.chunk_size}",
+                    flush=True,
+                )
 
-                    if matched_dbs:
-                        new_rows = _evaluate_db_chunk(
-                            matched_dbs,
-                            matched_toks,
-                            stypes,
-                            args.maps_root,
-                            args.ckpt_dir,
-                            args.planners,
-                            args.mode,
-                            args.device,
-                            done_keys,
+                total_eval_tokens = len({t for t, p in done_keys if p == args.planners[0]})
+                with tempfile.TemporaryDirectory(prefix="nuplan_s3_chunk_") as work_tmp:
+                    work_dir = Path(work_tmp)
+                    for c_idx in range(0, len(all_entries), args.chunk_size):
+                        if args.max_scenarios > 0 and total_eval_tokens >= args.max_scenarios:
+                            print(f"[DONE] Reached --max-scenarios={args.max_scenarios}", flush=True)
+                            break
+                        chunk_entries = all_entries[c_idx : c_idx + args.chunk_size]
+                        # Skip entries already known from manifest to have 0 tokens OR all (token, planner) done
+                        entries_to_fetch = []
+                        for entry in chunk_entries:
+                            name = Path(entry).name
+                            if name in manifest:
+                                toks = manifest[name]
+                                if not toks:
+                                    continue
+                                if all((t, p) in done_keys for t in toks for p in args.planners):
+                                    continue
+                            entries_to_fetch.append(entry)
+
+                        if not entries_to_fetch:
+                            continue
+
+                        t_dl = time.perf_counter()
+                        matched_pairs = []
+                        downloaded_paths: List[Path] = []
+                        for entry in entries_to_fetch:
+                            fname = Path(entry).name
+                            dst = work_dir / fname
+                            with zf.open(entry) as src, open(dst, "wb") as out_f:
+                                while True:
+                                    buf = src.read(4 * 1024 * 1024)
+                                    if not buf:
+                                        break
+                                    out_f.write(buf)
+                            downloaded_paths.append(dst)
+                            toks = manifest.get(fname)
+                            if toks is None:
+                                toks = _find_matching_tokens_in_db(dst, target_tokens)
+                                manifest[fname] = toks
+                            if toks:
+                                matched_pairs.append((dst, toks))
+                            else:
+                                dst.unlink(missing_ok=True)
+                        manifest_path.write_text(json.dumps(manifest, indent=1))
+                        n_toks = sum(len(t) for _, t in matched_pairs)
+                        print(
+                            f"  [Chunk {c_idx//args.chunk_size + 1:3d}] fetched {len(entries_to_fetch)} DBs in "
+                            f"{time.perf_counter()-t_dl:.1f}s -> matched {n_toks} tokens in {len(matched_pairs)} DBs",
+                            flush=True,
                         )
-                        if new_rows:
-                            done_rows.extend(new_rows)
-                            for r in new_rows:
-                                done_keys.add((str(r["token"]).lower(), str(r["planner"])))
-                            df_cur = pd.DataFrame(done_rows)
-                            df_cur.to_csv(csv_path, index=False)
-                            total_eval_tokens = len({t for t, p in done_keys if p == args.planners[0]})
-                            summary_str = " | ".join(
-                                f"{p}={df_cur[df_cur['planner']==p]['score'].mean():.2f}"
-                                for p in args.planners
-                                if p in df_cur["planner"].values
-                            )
-                            print(
-                                f"  [SAVED] {total_eval_tokens}/{len(target_tokens)} official tokens | {summary_str}",
-                                flush=True,
-                            )
 
-                    # Delete temporary DBs immediately so disk stays < 4 GB!
-                    for p in downloaded_paths:
-                        p.unlink(missing_ok=True)
+                        if matched_pairs:
+                            if args.max_scenarios > 0:
+                                rem = max(1, args.max_scenarios - total_eval_tokens)
+                                trimmed = []
+                                for db, toks in matched_pairs:
+                                    if rem <= 0:
+                                        break
+                                    take = toks[:rem]
+                                    trimmed.append((db, take))
+                                    rem -= len(take)
+                                matched_pairs = trimmed
+                            t_sim = time.perf_counter()
+                            new_rows = _evaluate_db_chunk(
+                                matched_pairs,
+                                stypes,
+                                args.maps_root,
+                                args.ckpt_dir,
+                                args.planners,
+                                args.mode,
+                                args.device,
+                                done_keys,
+                                pool,
+                                chunk_id=c_idx,
+                            )
+                            if new_rows:
+                                done_rows.extend(new_rows)
+                                for r in new_rows:
+                                    done_keys.add((str(r["token"]).lower(), str(r["planner"])))
+                                df_cur = pd.DataFrame(done_rows)
+                                df_cur.to_csv(csv_path, index=False)
+                                total_eval_tokens = len({t for t, p in done_keys if p == args.planners[0]})
+                                summary_str = " | ".join(
+                                    f"{p}={df_cur[df_cur['planner']==p]['score'].mean():.2f}"
+                                    for p in args.planners
+                                    if p in df_cur["planner"].values
+                                )
+                                print(
+                                    f"  [SAVED] {total_eval_tokens}/{len(target_tokens)} official tokens "
+                                    f"({len(new_rows)} runs in {time.perf_counter()-t_sim:.1f}s) | {summary_str}",
+                                    flush=True,
+                                )
+
+                        # Delete temporary DBs immediately so disk stays < 4 GB!
+                        for p in downloaded_paths:
+                            p.unlink(missing_ok=True)
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
 
     if done_rows:
         df_fin = pd.DataFrame(done_rows)

@@ -195,6 +195,7 @@ def sample_homotopy_parallel_diffusion(
     warm_start_alpha: float = 0.25,
     enable_homotopy_guidance: bool = True,
     seed: Optional[int] = None,
+    high_noise_scale: Optional[float] = None,
 ) -> Tuple[np.ndarray, np.ndarray, int]:
     """Sample K joint `(ego, neighbors)` trajectories in ONE batched frozen-decoder pass.
 
@@ -236,6 +237,10 @@ def sample_homotopy_parallel_diffusion(
         noise = torch.randn((K, P, T, 4), generator=gen, device=device) * 0.5
     else:
         noise = torch.randn((K, P, T, 4), device=device) * 0.5
+
+    if high_noise_scale is not None and K > 1:
+        # B1 baseline: inflate latent noise temperature on branches 1..K-1 while keeping Branch 0 nominal
+        noise[1:] = noise[1:] * (float(high_noise_scale) / 0.5)
 
     if enable_homotopy_guidance and warm_start_alpha > 0.0:
         for k, c in enumerate(corridors):

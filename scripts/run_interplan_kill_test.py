@@ -16,7 +16,8 @@ def main() -> None:
     ap.add_argument("--maps-root", type=Path, default=Path.home() / "nuplan_workspace/dataset/maps/nuplan-maps-v1.0")
     ap.add_argument("--ckpt-dir", type=Path, default=Path.home() / "nuplan_workspace/checkpoints/diffusion_planner")
     ap.add_argument("--planners", nargs="+", default=["idm", "dp_uncond", "dp_guided", "dp_best_of_6"])
-    ap.add_argument("--per-type", type=int, default=3, help="Scenarios per OOD category (max 10 => full 80)")
+    ap.add_argument("--scenario-filter", default="interplan10", help="interplan10 (80) or benchmark_scenarios (335)")
+    ap.add_argument("--per-type", type=int, default=3, help="Scenarios per OOD category (10 for interplan10, 1000 for full 335)")
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     ap.add_argument("--output-dir", type=Path, default=Path("outputs/interplan_kill_test_24"))
@@ -29,6 +30,7 @@ def main() -> None:
         output_dir=args.output_dir,
         planners=args.planners,
         per_type=args.per_type,
+        scenario_filter=args.scenario_filter,
         workers=args.workers,
         device=args.device,
     )

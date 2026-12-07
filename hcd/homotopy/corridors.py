@@ -143,6 +143,8 @@ class HomotopyCorridor:
     is_goal_connected: bool = True
     is_oncoming_overtake: bool = False
     blocked_ahead: bool = False
+    has_static_structure: bool = False
+    red_light_ahead: bool = False
     speed_limit: float = 12.0
     lane_shift_dir: int = 0  # 0=keep, +1=left, -1=right
     valid: bool = True
@@ -498,6 +500,7 @@ def extract_homotopy_corridors(
     tracked_objects: Sequence[Any],
     drivable_cache: DrivableAreaCache,
     horizon_steps: int = 80,
+    traffic_light_data: Optional[Sequence[Any]] = None,
 ) -> List[HomotopyCorridor]:
     """Extract K=4 semantic homotopy corridors for parallel early-time diffusion guidance."""
     ego_pose = (
@@ -542,8 +545,28 @@ def extract_homotopy_corridors(
         ego_lane, route_rb_set, route_rb_index, cur_rb_idx, goal_xy
     )
 
-    # 2. Detect stationary obstacles blocking the current lane ahead (s in [1.5, 72]m)
-    obs_pts_ego: List[Tuple[float, float, float]] = []
+    # 2. Check upcoming traffic light status on current lane chain (for supervisory deadlock trigger)
+    red_lc_ids = {
+        str(tl.lane_connector_id)
+        for tl in (traffic_light_data or [])
+        if getattr(getattr(tl, "status", None), "name", "") in ("RED", "YELLOW")
+    }
+    red_light_ahead = False
+    if red_lc_ids:
+        for edge in keep_chain[:3]:
+            if str(edge.id) in red_lc_ids:
+                red_light_ahead = True
+                break
+        if not red_light_ahead:
+            for out_e in getattr(ego_lane, "outgoing_edges", []) or []:
+                if str(out_e.id) in red_lc_ids and (
+                    not route_rb_set or out_e.get_roadblock_id() in route_rb_set
+                ):
+                    red_light_ahead = True
+                    break
+
+    # 3. Detect stationary obstacles blocking the current lane ahead (s in [1.0, 72]m)
+    obs_pts_ego: List[Tuple[float, float, float, bool]] = []
     c_inv, s_inv = float(np.cos(-ego_pose[2])), float(np.sin(-ego_pose[2]))
     for obj in tracked_objects:
         tname = obj.tracked_object_type.name
@@ -565,21 +588,24 @@ def extract_homotopy_corridors(
                 oh = float(obj.center.heading) - ego_pose[2]
                 co, so = float(np.cos(oh)), float(np.sin(oh))
                 for off in (-half_l * 0.7, 0.0, half_l * 0.7):
-                    obs_pts_ego.append((rx + off * co, ry + off * so, half_w))
+                    obs_pts_ego.append((rx + off * co, ry + off * so, half_w, False))
             else:
-                obs_pts_ego.append((rx, ry, max(half_l, half_w)))
+                obs_pts_ego.append((rx, ry, max(half_l, half_w), bool(is_static_type)))
 
     blocked_ahead = False
+    has_static_structure = False
     block_s_min, block_s_max = 1e6, -1e6
     block_d_min, block_d_max = 1e6, -1e6
     if obs_pts_ego and keep_poly_ego.shape[0] >= 2:
         pts_arr = np.array([[p[0], p[1]] for p in obs_pts_ego], dtype=np.float64)
         rad_arr = np.array([p[2] for p in obs_pts_ego], dtype=np.float64)
+        struct_arr = np.array([p[3] for p in obs_pts_ego], dtype=bool)
         s_obs, d_obs = _frenet_project(pts_arr, keep_poly_ego)
         # Intrusion into ego lane: |d| - radius < 1.45m (ego half width 1.15m + 0.30m)
         in_lane = (s_obs >= 1.0) & (s_obs <= 72.0) & ((np.abs(d_obs) - rad_arr) < 1.45)
         if np.any(in_lane):
             blocked_ahead = True
+            has_static_structure = bool(np.any(struct_arr[in_lane]))
             block_s_min = float(np.min(s_obs[in_lane] - rad_arr[in_lane]))
             block_s_max = float(np.max(s_obs[in_lane] + rad_arr[in_lane]))
             block_d_min = float(np.min(d_obs[in_lane] - rad_arr[in_lane]))
@@ -634,6 +660,8 @@ def extract_homotopy_corridors(
             is_goal_connected=keep_goal_ok,
             is_oncoming_overtake=False,
             blocked_ahead=blocked_ahead,
+            has_static_structure=has_static_structure,
+            red_light_ahead=red_light_ahead,
             speed_limit=speed_lim,
             lane_shift_dir=0,
             valid=True,
@@ -646,6 +674,8 @@ def extract_homotopy_corridors(
             is_goal_connected=keep_goal_ok,
             is_oncoming_overtake=False,
             blocked_ahead=blocked_ahead,
+            has_static_structure=has_static_structure,
+            red_light_ahead=red_light_ahead,
             speed_limit=speed_lim,
             lane_shift_dir=0,
             valid=True,
@@ -703,6 +733,8 @@ def extract_homotopy_corridors(
                 is_goal_connected=is_goal_conn,
                 is_oncoming_overtake=is_oncoming,
                 blocked_ahead=blocked_ahead,
+                has_static_structure=has_static_structure,
+                red_light_ahead=red_light_ahead,
                 speed_limit=speed_lim,
                 lane_shift_dir=side,
                 valid=valid,

@@ -42,6 +42,8 @@ class HCDConfig:
     mode_variant: str = "hcd_full"  # "dp_single_cbf" | "hcd_no_cbf" | "hcd_no_homotopy" | "hcd_full" | "dp_high_noise_cbf" | "dp_pdm_offset_cbf" | "dp_corridor_direct_cbf"
     enable_homotopy: bool = True
     enable_cbf: bool = True
+    enable_supervisory_gate: bool = True
+    stall_trigger_steps: int = 20  # 2.0 s @ 10 Hz sustained stall -> deadlock event
     single_mode_only: bool = False
     high_noise_scale: Optional[float] = None
     posthoc_proposal_mode: Optional[str] = None  # None | "pdm_offset" | "corridor_direct"
@@ -157,6 +159,8 @@ def build_hcd_planner(
             self._drivable_cache = DrivableAreaCache()
             self._prev_mode_idx: int = 0
             self._step_idx: int = 0
+            self._stall_steps: int = 0
+            self._supervisory_hold: int = 0
             self.diagnostics: List[Dict[str, float]] = []
 
         def name(self) -> str:
@@ -166,6 +170,8 @@ def build_hcd_planner(
             self._drivable_cache.reset()
             self._prev_mode_idx = 0
             self._step_idx = 0
+            self._stall_steps = 0
+            self._supervisory_hold = 0
             self.diagnostics.clear()
             if not self._weights_loaded:
                 super().initialize(initialization)
@@ -193,6 +199,7 @@ def build_hcd_planner(
             mission_goal = getattr(self._initialization, "mission_goal", None)
 
             # 1. Extract Topological Homotopy Corridors (and update cached drivable area)
+            tl_data = list(getattr(current_input, "traffic_light_data", []) or [])
             corridors = extract_homotopy_corridors(
                 ego_state=ego_state,
                 map_api=self._map_api,
@@ -201,6 +208,7 @@ def build_hcd_planner(
                 tracked_objects=tracked_objects,
                 drivable_cache=self._drivable_cache,
                 horizon_steps=int(round(self._future_horizon / self._step_interval)),
+                traffic_light_data=tl_data,
             )
             if self.hcd_cfg.single_mode_only:
                 corridors = corridors[:1]
@@ -340,49 +348,92 @@ def build_hcd_planner(
                     )
                 results.append(res)
 
-            # 4. Feasibility-, TTC-, Progress-, and Minimum-Intervention Mode Selection
-            scores = np.zeros(K, dtype=np.float64)
-            nom_blocked = corridors[0].blocked_ahead
-            nom_goal_ok = corridors[0].is_goal_connected
+            # 4. Event-Triggered Supervisory Gate + v2.1 Feasibility/TTC/Progress Mode Selection
+            c0 = corridors[0]
+            r0 = results[0]
+            nom_blocked = c0.blocked_ahead
+            nom_goal_ok = c0.is_goal_connected
+            v0_cur = float(ego_state.dynamic_car_state.speed)
 
-            for k in range(K):
-                c = corridors[k]
-                r = results[k]
-                coll_viol = r.max_static_viol + r.max_dyn_viol
-                prog = _route_progress_score(r.trajectory_ego, c)
+            # Track sustained deadlock behind a stopped vehicle under green/unregulated flow
+            if nom_blocked and (not c0.red_light_ahead) and (v0_cur < 1.2):
+                self._stall_steps += 1
+            elif (v0_cur > 2.5) or (not nom_blocked) or c0.red_light_ahead:
+                self._stall_steps = 0
 
-                s = 0.0
-                s -= self.hcd_cfg.w_coll * coll_viol
-                s -= self.hcd_cfg.w_dac * r.max_dac_viol
-                s += self.hcd_cfg.w_prog * prog
-                s -= self.hcd_cfg.w_int * r.intervention_l2
-                s -= self.hcd_cfg.w_lat_shift * max(0.0, r.lat_shift_max - 0.5)
-                # Penalize tight dynamic gaps (protects TTC during lane changes & overtakes!)
-                if r.min_dyn_clearance < 0.75:
-                    s -= self.hcd_cfg.w_dyn_ttc * (0.75 - max(0.0, r.min_dyn_clearance))
-                s -= self.hcd_cfg.w_brake * r.braking_applied
+            # Four objective, scenario-agnostic supervisory triggers:
+            #   (1) Safety violation / shield intervention on nominal Branch 0
+            #   (2) Route-topology disconnection (must change lane to reach goal)
+            #   (3) Physical unmodeled roadblock structure (cones / barriers / czone signs)
+            #   (4) Sustained progress deadlock (>= stall_trigger_steps) under non-red light
+            evt_safety = bool(
+                r0.intervened or ((r0.max_static_viol + r0.max_dyn_viol + r0.max_dac_viol) > 1e-4)
+            )
+            evt_route = not nom_goal_ok
+            evt_structure = bool(c0.has_static_structure)
+            evt_deadlock = bool(
+                nom_blocked
+                and (not c0.red_light_ahead)
+                and (self._stall_steps >= self.hcd_cfg.stall_trigger_steps)
+            )
+            evt_any = evt_safety or evt_route or evt_structure or evt_deadlock
 
-                # Goal-lane connectivity bonus (drives required lane changes smoothly)
-                if c.is_goal_connected:
-                    s += self.hcd_cfg.w_goal_lane
-                # Preserve nominal learned prior when nominal lane is clear & goal-connected
-                if k == 0 and (not nom_blocked) and nom_goal_ok:
-                    s += self.hcd_cfg.w_nominal_prior
-                # Avoid unnecessary oncoming-lane excursions when current lane is clear
-                if c.is_oncoming_overtake and (not nom_blocked):
-                    s -= self.hcd_cfg.w_oncoming * 3.0
-                elif c.is_oncoming_overtake:
-                    s -= 0.4
-                # Penalize invalid bypass corridors
-                if not c.valid:
-                    s -= 8.0
-                # Hysteresis to prevent frame-to-frame mode oscillation
-                if k == self._prev_mode_idx:
-                    s += self.hcd_cfg.w_hysteresis
+            supervisory_active = (
+                (not self.hcd_cfg.enable_supervisory_gate)
+                or evt_any
+                or (self._supervisory_hold > 0 and self._prev_mode_idx != 0)
+            )
 
-                scores[k] = s
+            if not supervisory_active:
+                best_k = 0
+                self._supervisory_hold = 0
+            else:
+                scores = np.zeros(K, dtype=np.float64)
+                for k in range(K):
+                    c = corridors[k]
+                    r = results[k]
+                    coll_viol = r.max_static_viol + r.max_dyn_viol
+                    prog = _route_progress_score(r.trajectory_ego, c)
 
-            best_k = int(np.argmax(scores))
+                    s = 0.0
+                    s -= self.hcd_cfg.w_coll * coll_viol
+                    s -= self.hcd_cfg.w_dac * r.max_dac_viol
+                    s += self.hcd_cfg.w_prog * prog
+                    s -= self.hcd_cfg.w_int * r.intervention_l2
+                    s -= self.hcd_cfg.w_lat_shift * max(0.0, r.lat_shift_max - 0.5)
+                    # Penalize tight dynamic gaps (protects TTC during lane changes & overtakes!)
+                    if r.min_dyn_clearance < 0.75:
+                        s -= self.hcd_cfg.w_dyn_ttc * (0.75 - max(0.0, r.min_dyn_clearance))
+                    s -= self.hcd_cfg.w_brake * r.braking_applied
+
+                    # Goal-lane connectivity bonus (drives required lane changes smoothly)
+                    if c.is_goal_connected:
+                        s += self.hcd_cfg.w_goal_lane
+                    # Preserve nominal learned prior when nominal lane is clear & goal-connected
+                    if k == 0 and (not nom_blocked) and nom_goal_ok:
+                        s += self.hcd_cfg.w_nominal_prior
+                    # Avoid unnecessary oncoming-lane excursions when current lane is clear
+                    if c.is_oncoming_overtake and (not nom_blocked):
+                        s -= self.hcd_cfg.w_oncoming * 3.0
+                    elif c.is_oncoming_overtake:
+                        s -= 0.4
+                    # Penalize invalid bypass corridors
+                    if not c.valid:
+                        s -= 8.0
+                    # Hysteresis to prevent frame-to-frame mode oscillation
+                    if k == self._prev_mode_idx:
+                        s += self.hcd_cfg.w_hysteresis
+
+                    scores[k] = s
+
+                best_k = int(np.argmax(scores))
+                if evt_any and best_k != 0:
+                    self._supervisory_hold = 15  # 1.5s smooth maneuver completion hold
+                elif best_k == 0:
+                    self._supervisory_hold = 0
+                elif self._supervisory_hold > 0:
+                    self._supervisory_hold -= 1
+
             self._prev_mode_idx = best_k
             best_res = results[best_k]
 
@@ -395,6 +446,7 @@ def build_hcd_planner(
                     "lat_spread_4s": lat_spread,
                     "end_std_4s": end_std,
                     "selected_mode": float(best_k),
+                    "sup_active": float(supervisory_active),
                     "cbf_intervened": float(best_res.intervened),
                     "cbf_int_l2": float(best_res.intervention_l2),
                     "cbf_braked": float(best_res.braking_applied > 0.0),

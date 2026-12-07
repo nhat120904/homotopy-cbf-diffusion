@@ -393,11 +393,12 @@ def _eval_nuplan_token_task(
         os.environ["NUPLAN_DATA_ROOT"] = str(db_path.parent)
         os.environ["NUPLAN_MAPS_ROOT"] = str(maps_root)
 
+        quoted_toks = ",".join(f'"{t}"' for t in db_tokens)
         overrides = [
             f"+simulation={sim_cfg}",
             "scenario_builder=nuplan",
             "scenario_filter=all_scenarios",
-            f"scenario_filter.scenario_tokens=[{','.join(db_tokens)}]",
+            f"scenario_filter.scenario_tokens=[{quoted_toks}]",
             "scenario_filter.remove_invalid_goals=true",
             "scenario_filter.shuffle=false",
             "worker=sequential",
@@ -646,8 +647,8 @@ def main() -> None:
             )
 
             total_eval_tokens = len({t for t, p in done_keys if p == args.planners[0]})
-            with tempfile.TemporaryDirectory(prefix="nuplan_s3_chunk_") as work_tmp:
-                work_dir = Path(work_tmp)
+            work_dir = Path(tempfile.mkdtemp(prefix="nuplan_s3_chunk_"))
+            try:
                 for c_idx in range(0, len(entry_infos), args.chunk_size):
                     if args.max_scenarios > 0 and total_eval_tokens >= args.max_scenarios:
                         print(f"[DONE] Reached --max-scenarios={args.max_scenarios}", flush=True)
@@ -738,6 +739,8 @@ def main() -> None:
                     # Delete temporary DBs immediately so disk stays < 3 GB!
                     for p in downloaded_paths:
                         p.unlink(missing_ok=True)
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
     finally:
         if pool is not None:
             pool.shutdown(wait=True)

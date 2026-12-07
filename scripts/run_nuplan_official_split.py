@@ -21,19 +21,24 @@ import io
 import json
 import multiprocessing as mp
 import os
+import random
 import shutil
 import sqlite3
+import struct
 import tempfile
+import threading
 import time
-import urllib.request
 import warnings
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
+import requests
 import yaml
+from requests.adapters import HTTPAdapter
 
 from hcd.eval.interplan_runner import build_planner_by_name
 
@@ -52,14 +57,31 @@ SPLIT_CONFIG = {
 }
 
 
-class HttpRangeFile(io.RawIOBase):
-    """Seekable HTTP-Range reader for streaming individual `.db` files out of S3 zip archives."""
+def _make_http_session(pool_size: int = 16) -> requests.Session:
+    sess = requests.Session()
+    adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    sess.mount("https://", adapter)
+    sess.mount("http://", adapter)
+    return sess
 
-    def __init__(self, url: str) -> None:
+
+class HttpRangeFile(io.RawIOBase):
+    """Keep-alive, auto-retrying HTTP-Range reader for reading ZIP central directories on S3."""
+
+    def __init__(self, url: str, max_retries: int = 6) -> None:
         self.url = url
-        req = urllib.request.Request(url, method="HEAD")
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            self.size = int(resp.headers["Content-Length"])
+        self.max_retries = max_retries
+        self.session = _make_http_session(pool_size=4)
+        for attempt in range(max_retries):
+            try:
+                resp = self.session.head(url, timeout=(20, 60))
+                resp.raise_for_status()
+                self.size = int(resp.headers["Content-Length"])
+                break
+            except Exception:
+                if attempt == max_retries - 1:
+                    raise
+                time.sleep(min(20.0, 1.5 * (2**attempt)) + random.uniform(0.0, 0.5))
         self.pos = 0
 
     def readable(self) -> bool:
@@ -84,13 +106,172 @@ class HttpRangeFile(io.RawIOBase):
         if self.pos >= self.size:
             return 0
         end = min(self.pos + len(b) - 1, self.size - 1)
-        req = urllib.request.Request(self.url, headers={"Range": f"bytes={self.pos}-{end}"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = resp.read()
-        n = len(data)
-        b[:n] = data
-        self.pos += n
-        return n
+        last_err: Optional[Exception] = None
+        for attempt in range(self.max_retries):
+            try:
+                resp = self.session.get(
+                    self.url,
+                    headers={"Range": f"bytes={self.pos}-{end}"},
+                    timeout=(20, 90),
+                )
+                resp.raise_for_status()
+                data = resp.content
+                n = len(data)
+                b[:n] = data
+                self.pos += n
+                return n
+            except Exception as exc:
+                last_err = exc
+                if attempt < self.max_retries - 1:
+                    time.sleep(min(20.0, 1.5 * (2**attempt)) + random.uniform(0.0, 0.5))
+        raise RuntimeError(f"HttpRangeFile failed after {self.max_retries} retries: {last_err}") from last_err
+
+
+_THREAD_LOCAL = threading.local()
+
+
+def _get_thread_session() -> requests.Session:
+    sess = getattr(_THREAD_LOCAL, "session", None)
+    if sess is None:
+        sess = _make_http_session(pool_size=4)
+        _THREAD_LOCAL.session = sess
+    return sess
+
+
+def _download_zip_entry_direct(
+    url: str,
+    zip_size: int,
+    info: zipfile.ZipInfo,
+    dst: Path,
+    max_retries: int = 6,
+) -> Path:
+    """Download & decompress one ZIP entry in ONE keep-alive HTTP Range request with CRC32 verification."""
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ValueError(f"Unsupported ZIP compression type {info.compress_type} for {info.filename}")
+
+    fname_len_est = len(info.filename.encode("utf-8"))
+    extra_pad = 1024
+    tmp_dst = dst.with_suffix(dst.suffix + f".part_{threading.get_ident()}")
+
+    last_err: Optional[Exception] = None
+    for attempt in range(max_retries):
+        sess = _get_thread_session()
+        try:
+            start = int(info.header_offset)
+            end = min(zip_size - 1, start + 30 + fname_len_est + extra_pad + int(info.compress_size) - 1)
+            with sess.get(
+                url,
+                headers={"Range": f"bytes={start}-{end}"},
+                stream=True,
+                timeout=(20, 120),
+            ) as resp:
+                resp.raise_for_status()
+                hdr_buf = bytearray()
+                hdr_len: Optional[int] = None
+                comp_rem = int(info.compress_size)
+                decomp = zlib.decompressobj(-zlib.MAX_WBITS) if info.compress_type == zipfile.ZIP_DEFLATED else None
+                crc = 0
+                written = 0
+
+                with open(tmp_dst, "wb") as out_f:
+                    for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                        if not chunk:
+                            continue
+                        if hdr_len is None:
+                            hdr_buf.extend(chunk)
+                            if len(hdr_buf) < 30:
+                                continue
+                            if hdr_buf[:4] != b"PK\x03\x04":
+                                raise ValueError(f"Invalid ZIP local header magic for {info.filename}")
+                            fn_len, ex_len = struct.unpack("<HH", hdr_buf[26:30])
+                            hdr_len = 30 + fn_len + ex_len
+                            if ex_len > extra_pad:
+                                extra_pad = ex_len + 256
+                                raise ValueError(f"Local extra header {ex_len} > pad; retrying with larger pad")
+                            if len(hdr_buf) < hdr_len:
+                                continue
+                            payload = bytes(hdr_buf[hdr_len:])
+                            hdr_buf.clear()
+                        else:
+                            payload = chunk
+
+                        if not payload or comp_rem <= 0:
+                            continue
+                        if len(payload) > comp_rem:
+                            payload = payload[:comp_rem]
+                        comp_rem -= len(payload)
+
+                        out_bytes = decomp.decompress(payload) if decomp is not None else payload
+                        if out_bytes:
+                            out_f.write(out_bytes)
+                            crc = zlib.crc32(out_bytes, crc) & 0xFFFFFFFF
+                            written += len(out_bytes)
+
+                        if comp_rem == 0:
+                            break
+
+                    if decomp is not None:
+                        tail = decomp.flush()
+                        if tail:
+                            out_f.write(tail)
+                            crc = zlib.crc32(tail, crc) & 0xFFFFFFFF
+                            written += len(tail)
+
+            if comp_rem != 0:
+                raise IOError(f"Truncated stream for {info.filename}: {comp_rem} compressed bytes missing")
+            if written != info.file_size:
+                raise IOError(f"Size mismatch for {info.filename}: got {written}, expected {info.file_size}")
+            if crc != info.CRC:
+                raise IOError(f"CRC32 mismatch for {info.filename}: got {crc:#x}, expected {info.CRC:#x}")
+
+            os.replace(tmp_dst, dst)
+            return dst
+        except Exception as exc:
+            last_err = exc
+            tmp_dst.unlink(missing_ok=True)
+            # Reset thread session on connection errors to avoid stale sockets
+            _THREAD_LOCAL.session = None
+            if attempt < max_retries - 1:
+                time.sleep(min(25.0, 1.5 * (2**attempt)) + random.uniform(0.0, 0.7))
+
+    raise RuntimeError(f"Failed downloading {info.filename} after {max_retries} attempts: {last_err}") from last_err
+
+
+def _fetch_and_scan_chunk(
+    url: str,
+    zip_size: int,
+    entry_infos: List[zipfile.ZipInfo],
+    work_dir: Path,
+    target_tokens: Set[str],
+    manifest: Dict[str, List[str]],
+    dl_workers: int,
+) -> Tuple[List[Tuple[Path, List[str]]], List[Path]]:
+    """Download a chunk of `.db` entries in parallel, scan SQLite tokens, delete non-matching DBs immediately."""
+
+    def _one(info: zipfile.ZipInfo) -> Tuple[str, Optional[Path], List[str]]:
+        fname = Path(info.filename).name
+        dst = work_dir / fname
+        _download_zip_entry_direct(url, zip_size, info, dst)
+        toks = manifest.get(fname)
+        if toks is None:
+            toks = _find_matching_tokens_in_db(dst, target_tokens)
+        if toks:
+            return fname, dst, toks
+        dst.unlink(missing_ok=True)
+        return fname, None, []
+
+    matched_pairs: List[Tuple[Path, List[str]]] = []
+    downloaded_paths: List[Path] = []
+    with cf.ThreadPoolExecutor(max_workers=max(1, dl_workers)) as dl_pool:
+        futs = [dl_pool.submit(_one, info) for info in entry_infos]
+        for fut in cf.as_completed(futs):
+            fname, dst_opt, toks = fut.result()
+            manifest[fname] = toks
+            if dst_opt is not None:
+                matched_pairs.append((dst_opt, toks))
+                downloaded_paths.append(dst_opt)
+    matched_pairs.sort(key=lambda x: x[0].name)
+    return matched_pairs, downloaded_paths
 
 
 def _load_split_spec(split: str, dp_repo_root: Path) -> Tuple[List[str], Set[str]]:
@@ -355,8 +536,9 @@ def main() -> None:
     ap.add_argument("--maps-root", type=Path, default=Path.home() / "nuplan_workspace/dataset/maps/nuplan-maps-v1.0")
     ap.add_argument("--ckpt-dir", type=Path, default=Path.home() / "nuplan_workspace/checkpoints/diffusion_planner")
     ap.add_argument("--local-db-dir", type=Path, default=None, help="Optional directory if full split DBs are already local")
-    ap.add_argument("--chunk-size", type=int, default=25, help="Number of .db files per streamed chunk (~2.8 GB)")
-    ap.add_argument("--workers", type=int, default=4, help="Parallel simulation workers (use 8 on Colab Pro)")
+    ap.add_argument("--chunk-size", type=int, default=30, help="Number of .db files scanned per S3 chunk")
+    ap.add_argument("--workers", type=int, default=4, help="Parallel simulation workers (use 10 on Colab Pro L4, 5-6 on Mac)")
+    ap.add_argument("--dl-workers", type=int, default=12, help="Parallel HTTP keep-alive S3 download threads")
     ap.add_argument("--max-scenarios", type=int, default=0, help="Stop early once >= N official scenarios evaluated (0=all)")
     ap.add_argument("--device", default="cuda", choices=["cpu", "cuda"])
     ap.add_argument("--output-dir", type=Path, required=True)
@@ -369,7 +551,7 @@ def main() -> None:
     stypes, target_tokens = _load_split_spec(args.split, args.dp_repo)
     print(
         f"[{args.split}] Loaded {len(target_tokens)} official tokens across {len(stypes)} types | "
-        f"workers={args.workers} | device={args.device} | chunk={args.chunk_size}",
+        f"workers={args.workers} | dl_workers={args.dl_workers} | device={args.device} | chunk={args.chunk_size}",
         flush=True,
     )
 
@@ -447,113 +629,115 @@ def main() -> None:
                         flush=True,
                     )
         else:
-            # Streaming chunked HTTP-Range evaluation directly from Motional S3 (~2.8 GB peak disk!)
+            # Streaming chunked parallel HTTP-Range evaluation directly from Motional S3 (keep-alive + retry!)
             zip_url = SPLIT_CONFIG[args.split]["zip_url"]
             print(f"[STREAM] Opening S3 zip index: {zip_url}", flush=True)
-            with zipfile.ZipFile(io.BufferedReader(HttpRangeFile(zip_url), buffer_size=4 * 1024 * 1024)) as zf:
-                all_entries = sorted(n for n in zf.namelist() if n.endswith(".db"))
-                print(
-                    f"[STREAM] {len(all_entries)} total .db logs in archive; streaming in chunks of {args.chunk_size}",
-                    flush=True,
+            hrf = HttpRangeFile(zip_url)
+            zip_size = hrf.size
+            with zipfile.ZipFile(io.BufferedReader(hrf, buffer_size=4 * 1024 * 1024)) as zf:
+                entry_infos = sorted(
+                    (info for info in zf.infolist() if info.filename.endswith(".db")),
+                    key=lambda x: x.filename,
                 )
+            print(
+                f"[STREAM] {len(entry_infos)} total .db logs in archive ({zip_size / 1e9:.1f} GB); "
+                f"streaming in chunks of {args.chunk_size} with {args.dl_workers} parallel S3 threads",
+                flush=True,
+            )
 
-                total_eval_tokens = len({t for t, p in done_keys if p == args.planners[0]})
-                with tempfile.TemporaryDirectory(prefix="nuplan_s3_chunk_") as work_tmp:
-                    work_dir = Path(work_tmp)
-                    for c_idx in range(0, len(all_entries), args.chunk_size):
-                        if args.max_scenarios > 0 and total_eval_tokens >= args.max_scenarios:
-                            print(f"[DONE] Reached --max-scenarios={args.max_scenarios}", flush=True)
-                            break
-                        chunk_entries = all_entries[c_idx : c_idx + args.chunk_size]
-                        # Skip entries already known from manifest to have 0 tokens OR all (token, planner) done
-                        entries_to_fetch = []
-                        for entry in chunk_entries:
-                            name = Path(entry).name
-                            if name in manifest:
-                                toks = manifest[name]
-                                if not toks:
-                                    continue
-                                if all((t, p) in done_keys for t in toks for p in args.planners):
-                                    continue
-                            entries_to_fetch.append(entry)
+            total_eval_tokens = len({t for t, p in done_keys if p == args.planners[0]})
+            with tempfile.TemporaryDirectory(prefix="nuplan_s3_chunk_") as work_tmp:
+                work_dir = Path(work_tmp)
+                for c_idx in range(0, len(entry_infos), args.chunk_size):
+                    if args.max_scenarios > 0 and total_eval_tokens >= args.max_scenarios:
+                        print(f"[DONE] Reached --max-scenarios={args.max_scenarios}", flush=True)
+                        break
+                    chunk_infos = entry_infos[c_idx : c_idx + args.chunk_size]
+                    # Skip entries already known from manifest to have 0 tokens OR all (token, planner) done
+                    infos_to_fetch: List[zipfile.ZipInfo] = []
+                    for info in chunk_infos:
+                        name = Path(info.filename).name
+                        if name in manifest:
+                            toks = manifest[name]
+                            if not toks:
+                                continue
+                            if all((t, p) in done_keys for t in toks for p in args.planners):
+                                continue
+                        infos_to_fetch.append(info)
 
-                        if not entries_to_fetch:
-                            continue
+                    if not infos_to_fetch:
+                        continue
 
-                        t_dl = time.perf_counter()
-                        matched_pairs = []
-                        downloaded_paths: List[Path] = []
-                        for entry in entries_to_fetch:
-                            fname = Path(entry).name
-                            dst = work_dir / fname
-                            with zf.open(entry) as src, open(dst, "wb") as out_f:
-                                while True:
-                                    buf = src.read(4 * 1024 * 1024)
-                                    if not buf:
-                                        break
-                                    out_f.write(buf)
-                            downloaded_paths.append(dst)
-                            toks = manifest.get(fname)
-                            if toks is None:
-                                toks = _find_matching_tokens_in_db(dst, target_tokens)
-                                manifest[fname] = toks
-                            if toks:
-                                matched_pairs.append((dst, toks))
-                            else:
-                                dst.unlink(missing_ok=True)
-                        manifest_path.write_text(json.dumps(manifest, indent=1))
-                        n_toks = sum(len(t) for _, t in matched_pairs)
-                        print(
-                            f"  [Chunk {c_idx//args.chunk_size + 1:3d}] fetched {len(entries_to_fetch)} DBs in "
-                            f"{time.perf_counter()-t_dl:.1f}s -> matched {n_toks} tokens in {len(matched_pairs)} DBs",
-                            flush=True,
+                    t_dl = time.perf_counter()
+                    matched_pairs, downloaded_paths = _fetch_and_scan_chunk(
+                        zip_url,
+                        zip_size,
+                        infos_to_fetch,
+                        work_dir,
+                        target_tokens,
+                        manifest,
+                        dl_workers=args.dl_workers,
+                    )
+                    tmp_man = manifest_path.with_suffix(".json.tmp")
+                    tmp_man.write_text(json.dumps(manifest, indent=1))
+                    os.replace(tmp_man, manifest_path)
+
+                    n_toks = sum(len(t) for _, t in matched_pairs)
+                    dl_sec = time.perf_counter() - t_dl
+                    dl_gb = sum(i.compress_size for i in infos_to_fetch) / 1e9
+                    print(
+                        f"  [Chunk {c_idx//args.chunk_size + 1:3d}] fetched {len(infos_to_fetch)} DBs ({dl_gb:.2f} GB) in "
+                        f"{dl_sec:.1f}s ({dl_gb*1000/max(dl_sec,0.1):.1f} MB/s) -> matched {n_toks} tokens in {len(matched_pairs)} DBs",
+                        flush=True,
+                    )
+
+                    if matched_pairs:
+                        if args.max_scenarios > 0:
+                            rem = max(1, args.max_scenarios - total_eval_tokens)
+                            trimmed = []
+                            for db, toks in matched_pairs:
+                                if rem <= 0:
+                                    break
+                                take = toks[:rem]
+                                trimmed.append((db, take))
+                                rem -= len(take)
+                            matched_pairs = trimmed
+                        t_sim = time.perf_counter()
+                        new_rows = _evaluate_db_chunk(
+                            matched_pairs,
+                            stypes,
+                            args.maps_root,
+                            args.ckpt_dir,
+                            args.planners,
+                            args.mode,
+                            args.device,
+                            done_keys,
+                            pool,
+                            chunk_id=c_idx,
                         )
-
-                        if matched_pairs:
-                            if args.max_scenarios > 0:
-                                rem = max(1, args.max_scenarios - total_eval_tokens)
-                                trimmed = []
-                                for db, toks in matched_pairs:
-                                    if rem <= 0:
-                                        break
-                                    take = toks[:rem]
-                                    trimmed.append((db, take))
-                                    rem -= len(take)
-                                matched_pairs = trimmed
-                            t_sim = time.perf_counter()
-                            new_rows = _evaluate_db_chunk(
-                                matched_pairs,
-                                stypes,
-                                args.maps_root,
-                                args.ckpt_dir,
-                                args.planners,
-                                args.mode,
-                                args.device,
-                                done_keys,
-                                pool,
-                                chunk_id=c_idx,
+                        if new_rows:
+                            done_rows.extend(new_rows)
+                            for r in new_rows:
+                                done_keys.add((str(r["token"]).lower(), str(r["planner"])))
+                            df_cur = pd.DataFrame(done_rows)
+                            tmp_csv = csv_path.with_suffix(".csv.tmp")
+                            df_cur.to_csv(tmp_csv, index=False)
+                            os.replace(tmp_csv, csv_path)
+                            total_eval_tokens = len({t for t, p in done_keys if p == args.planners[0]})
+                            summary_str = " | ".join(
+                                f"{p}={df_cur[df_cur['planner']==p]['score'].mean():.2f}"
+                                for p in args.planners
+                                if p in df_cur["planner"].values
                             )
-                            if new_rows:
-                                done_rows.extend(new_rows)
-                                for r in new_rows:
-                                    done_keys.add((str(r["token"]).lower(), str(r["planner"])))
-                                df_cur = pd.DataFrame(done_rows)
-                                df_cur.to_csv(csv_path, index=False)
-                                total_eval_tokens = len({t for t, p in done_keys if p == args.planners[0]})
-                                summary_str = " | ".join(
-                                    f"{p}={df_cur[df_cur['planner']==p]['score'].mean():.2f}"
-                                    for p in args.planners
-                                    if p in df_cur["planner"].values
-                                )
-                                print(
-                                    f"  [SAVED] {total_eval_tokens}/{len(target_tokens)} official tokens "
-                                    f"({len(new_rows)} runs in {time.perf_counter()-t_sim:.1f}s) | {summary_str}",
-                                    flush=True,
-                                )
+                            print(
+                                f"  [SAVED] {total_eval_tokens}/{len(target_tokens)} official tokens "
+                                f"({len(new_rows)} runs in {time.perf_counter()-t_sim:.1f}s) | {summary_str}",
+                                flush=True,
+                            )
 
-                        # Delete temporary DBs immediately so disk stays < 4 GB!
-                        for p in downloaded_paths:
-                            p.unlink(missing_ok=True)
+                    # Delete temporary DBs immediately so disk stays < 3 GB!
+                    for p in downloaded_paths:
+                        p.unlink(missing_ok=True)
     finally:
         if pool is not None:
             pool.shutdown(wait=True)

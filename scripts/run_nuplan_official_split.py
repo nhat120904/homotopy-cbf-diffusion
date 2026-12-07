@@ -50,6 +50,10 @@ SPLIT_CONFIG = {
         "zip_url": f"{S3_BASE}/nuplan-v1.1_test.zip",
         "yaml_rel": "diffusion_planner/config/scenario_filter/test14-hard.yaml",
     },
+    "test14_random": {
+        "zip_url": f"{S3_BASE}/nuplan-v1.1_test.zip",
+        "yaml_rel": "diffusion_planner/config/scenario_filter/test14-random.yaml",
+    },
     "val14": {
         "zip_url": f"{S3_BASE}/nuplan-v1.1_val.zip",
         "yaml_rel": "diffusion_planner/config/scenario_filter/val14.yaml",
@@ -274,14 +278,84 @@ def _fetch_and_scan_chunk(
     return matched_pairs, downloaded_paths
 
 
-def _load_split_spec(split: str, dp_repo_root: Path) -> Tuple[List[str], Set[str]]:
+def _load_split_yaml(split: str, dp_repo_root: Path) -> Tuple[List[str], Set[str], int, float]:
     cfg_path = dp_repo_root / SPLIT_CONFIG[split]["yaml_rel"]
     if not cfg_path.exists():
         raise FileNotFoundError(f"Could not find official split YAML at {cfg_path}")
     y = yaml.safe_load(cfg_path.read_text())
     stypes = list(y.get("scenario_types") or [])
     tokens = {str(t).lower() for t in (y.get("scenario_tokens") or [])}
+    num_per_type = int(y.get("num_scenarios_per_type") or 0)
+    ts_thresh = float(y.get("timestamp_threshold_s") or 15.0)
+    return stypes, tokens, num_per_type, ts_thresh
+
+
+def _load_split_spec(split: str, dp_repo_root: Path) -> Tuple[List[str], Set[str]]:
+    stypes, tokens, _, _ = _load_split_yaml(split, dp_repo_root)
     return stypes, tokens
+
+
+def _extract_type_tokens_from_db(
+    db_path: Path,
+    scenario_types: List[str],
+    timestamp_threshold_s: float = 15.0,
+) -> Dict[str, List[str]]:
+    """Extract timestamp-spaced lidar_pc tokens per scenario_type matching nuPlan equisampling."""
+    if not scenario_types:
+        return {}
+    con = sqlite3.connect(str(db_path))
+    cur = con.cursor()
+    placeholders = ",".join("?" for _ in scenario_types)
+    cur.execute(
+        f"SELECT st.type, lower(hex(st.lidar_pc_token)), lp.timestamp "
+        f"FROM scenario_tag st JOIN lidar_pc lp ON st.lidar_pc_token = lp.token "
+        f"WHERE st.type IN ({placeholders}) ORDER BY lp.timestamp ASC",
+        tuple(scenario_types),
+    )
+    thresh_us = int(round(timestamp_threshold_s * 1_000_000))
+    by_type: Dict[str, List[str]] = {st: [] for st in scenario_types}
+    last_ts: Dict[str, int] = {}
+    seen_tok: Dict[str, Set[str]] = {st: set() for st in scenario_types}
+    for stype, tok, ts in cur.fetchall():
+        if tok in seen_tok[stype]:
+            continue
+        prev = last_ts.get(stype)
+        if prev is not None and (int(ts) - prev) < thresh_us:
+            continue
+        seen_tok[stype].add(tok)
+        by_type[stype].append(tok)
+        last_ts[stype] = int(ts)
+    con.close()
+    return {st: toks for st, toks in by_type.items() if toks}
+
+
+def _equisample_type_manifest(
+    per_db_by_type: Dict[str, Dict[str, List[str]]],
+    scenario_types: List[str],
+    num_per_type: int,
+) -> Dict[str, List[str]]:
+    """Apply nuPlan deterministic equisampling (filter_num_scenarios_per_type, randomize=False)."""
+    all_cands: Dict[str, List[Tuple[str, str]]] = {st: [] for st in scenario_types}
+    for db_name in sorted(per_db_by_type.keys()):
+        by_type = per_db_by_type[db_name]
+        for st in scenario_types:
+            for tok in by_type.get(st, []):
+                all_cands[st].append((db_name, tok))
+
+    manifest: Dict[str, Set[str]] = {db_name: set() for db_name in per_db_by_type.keys()}
+    for st in scenario_types:
+        cands = all_cands[st]
+        if not cands:
+            continue
+        if num_per_type > 0:
+            step = max(len(cands) // num_per_type, 1)
+            chosen = cands[::step][:num_per_type]
+        else:
+            chosen = cands
+        for db_name, tok in chosen:
+            manifest[db_name].add(tok)
+
+    return {db_name: sorted(toks) for db_name, toks in sorted(manifest.items())}
 
 
 def _find_matching_tokens_in_db(db_path: Path, target_tokens: Set[str]) -> List[str]:
@@ -529,8 +603,8 @@ def _evaluate_db_chunk(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Official nuPlan Val14 / Test14-hard Streaming Evaluator")
-    ap.add_argument("--split", required=True, choices=["test14_hard", "val14"])
+    ap = argparse.ArgumentParser(description="Official nuPlan Val14 / Test14-hard / Test14-random Streaming Evaluator")
+    ap.add_argument("--split", required=True, choices=["test14_hard", "test14_random", "val14"])
     ap.add_argument("--mode", default="nonreactive", choices=["nonreactive", "reactive"])
     ap.add_argument("--planners", nargs="+", default=["dp_uncond", "hcd_full"])
     ap.add_argument("--dp-repo", type=Path, default=Path.home() / "nuplan_workspace/Diffusion-Planner")
@@ -549,16 +623,92 @@ def main() -> None:
         os.environ[k] = "1"
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    stypes, target_tokens = _load_split_spec(args.split, args.dp_repo)
+    stypes, target_tokens, num_per_type, ts_thresh = _load_split_yaml(args.split, args.dp_repo)
     print(
-        f"[{args.split}] Loaded {len(target_tokens)} official tokens across {len(stypes)} types | "
-        f"workers={args.workers} | dl_workers={args.dl_workers} | device={args.device} | chunk={args.chunk_size}",
+        f"[{args.split}] Loaded {len(target_tokens)} explicit tokens across {len(stypes)} types "
+        f"(num_per_type={num_per_type}) | workers={args.workers} | dl_workers={args.dl_workers} | "
+        f"device={args.device} | chunk={args.chunk_size}",
         flush=True,
     )
 
     csv_path = args.output_dir / f"nuplan_{args.split}_{args.mode}.csv"
     manifest_path = args.output_dir / f"{args.split}_manifest.json"
     manifest: Dict[str, List[str]] = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
+
+    # For type-equisampled splits (e.g. test14_random without explicit scenario_tokens),
+    # deterministically construct manifest once and cache it identically to explicit splits.
+    if not target_tokens:
+        if any(manifest.values()):
+            target_tokens = {str(t).lower() for toks in manifest.values() for t in toks}
+            print(f"[{args.split}] Reusing cached manifest: {len(target_tokens)} tokens", flush=True)
+        elif args.local_db_dir is not None and args.local_db_dir.exists():
+            local_dbs = sorted(args.local_db_dir.rglob("*.db"))
+            per_db_by_type = {
+                db.name: _extract_type_tokens_from_db(db, stypes, ts_thresh)
+                for db in local_dbs
+            }
+            manifest = _equisample_type_manifest(per_db_by_type, stypes, num_per_type)
+            tmp_man = manifest_path.with_suffix(".json.tmp")
+            tmp_man.write_text(json.dumps(manifest, indent=1))
+            os.replace(tmp_man, manifest_path)
+            target_tokens = {str(t).lower() for toks in manifest.values() for t in toks}
+            print(f"[{args.split}] Built local manifest: {len(target_tokens)} equisampled tokens across {len(local_dbs)} DBs", flush=True)
+        else:
+            zip_url = SPLIT_CONFIG[args.split]["zip_url"]
+            type_idx_path = args.output_dir / f"{args.split}_type_index.json"
+            type_index: Dict[str, Dict[str, List[str]]] = (
+                json.loads(type_idx_path.read_text()) if type_idx_path.exists() else {}
+            )
+            hrf = HttpRangeFile(zip_url)
+            zip_size = hrf.size
+            with zipfile.ZipFile(io.BufferedReader(hrf, buffer_size=4 * 1024 * 1024)) as zf:
+                entry_infos = sorted(
+                    (info for info in zf.infolist() if info.filename.endswith(".db")),
+                    key=lambda x: x.filename,
+                )
+            missing_infos = [i for i in entry_infos if Path(i.filename).name not in type_index]
+            if missing_infos:
+                print(
+                    f"[{args.split}] Indexing {len(missing_infos)}/{len(entry_infos)} S3 DBs for deterministic equisampling...",
+                    flush=True,
+                )
+                idx_work = Path(tempfile.mkdtemp(prefix=f"nuplan_idx_{args.split}_"))
+                try:
+                    for c_idx in range(0, len(missing_infos), args.chunk_size):
+                        chunk = missing_infos[c_idx : c_idx + args.chunk_size]
+
+                        def _scan_one(info: zipfile.ZipInfo) -> Tuple[str, Dict[str, List[str]]]:
+                            fname = Path(info.filename).name
+                            dst = idx_work / fname
+                            _download_zip_entry_direct(zip_url, zip_size, info, dst)
+                            try:
+                                by_t = _extract_type_tokens_from_db(dst, stypes, ts_thresh)
+                            finally:
+                                dst.unlink(missing_ok=True)
+                            return fname, by_t
+
+                        with cf.ThreadPoolExecutor(max_workers=max(1, args.dl_workers)) as dl_pool:
+                            for fname, by_t in dl_pool.map(_scan_one, chunk):
+                                type_index[fname] = by_t
+                        tmp_idx = type_idx_path.with_suffix(".json.tmp")
+                        tmp_idx.write_text(json.dumps(type_index, indent=1))
+                        os.replace(tmp_idx, type_idx_path)
+                        print(
+                            f"  [INDEX] {len(type_index)}/{len(entry_infos)} DBs indexed",
+                            flush=True,
+                        )
+                finally:
+                    shutil.rmtree(idx_work, ignore_errors=True)
+            manifest = _equisample_type_manifest(type_index, stypes, num_per_type)
+            tmp_man = manifest_path.with_suffix(".json.tmp")
+            tmp_man.write_text(json.dumps(manifest, indent=1))
+            os.replace(tmp_man, manifest_path)
+            target_tokens = {str(t).lower() for toks in manifest.values() for t in toks}
+            n_active = sum(1 for v in manifest.values() if v)
+            print(
+                f"[{args.split}] Built S3 manifest: {len(target_tokens)} equisampled tokens in {n_active}/{len(manifest)} DBs",
+                flush=True,
+            )
 
     done_rows: List[Dict[str, Any]] = []
     done_keys: Set[Tuple[str, str]] = set()

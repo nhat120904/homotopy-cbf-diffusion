@@ -327,14 +327,19 @@ def _frenet_project(points_xy: np.ndarray, centerline: np.ndarray) -> Tuple[np.n
     s_cum = np.concatenate([[0.0], np.cumsum(seg_len)])
     tangents = diffs / seg_len[:, None]
 
-    # Nearest vertex (fast, polyline sampled at 1m)
+    # Nearest vertex (fast, polyline sampled at 1m); do NOT clamp past start/end of polyline
+    # so distant objects beyond the polyline end keep their true longitudinal s instead of collapsing to the tip!
     d2 = np.sum((points_xy[:, None, :] - centerline[None, :, :]) ** 2, axis=-1)
     idx = np.argmin(d2, axis=1)
     seg_idx = np.minimum(idx, centerline.shape[0] - 2)
     rel = points_xy - centerline[seg_idx]
     t_vec = tangents[seg_idx]
     n_vec = np.stack([-t_vec[:, 1], t_vec[:, 0]], axis=-1)  # left normal
-    along = np.clip(np.sum(rel * t_vec, axis=-1), 0.0, seg_len[seg_idx])
+    along_raw = np.sum(rel * t_vec, axis=-1)
+    last_seg = centerline.shape[0] - 2
+    along = np.clip(along_raw, 0.0, seg_len[seg_idx])
+    along = np.where((seg_idx == 0) & (along_raw < 0.0), along_raw, along)
+    along = np.where((seg_idx == last_seg) & (along_raw > seg_len[seg_idx]), along_raw, along)
     s = s_cum[seg_idx] + along
     d = np.sum(rel * n_vec, axis=-1)
     return s, d
@@ -572,7 +577,8 @@ def extract_homotopy_corridors(
         tname = obj.tracked_object_type.name
         v = getattr(obj, "velocity", None)
         spd = float(np.hypot(v.x, v.y)) if v is not None else 0.0
-        is_static_type = tname in ("TRAFFIC_CONE", "BARRIER", "CZONE_SIGN", "GENERIC_OBJECT")
+        is_roadblock_struct = tname in ("TRAFFIC_CONE", "BARRIER", "CZONE_SIGN")
+        is_static_type = is_roadblock_struct or (tname == "GENERIC_OBJECT")
         is_stopped_veh = (tname == "VEHICLE" and spd < 0.7)
         if not (is_static_type or is_stopped_veh):
             continue
@@ -590,7 +596,7 @@ def extract_homotopy_corridors(
                 for off in (-half_l * 0.7, 0.0, half_l * 0.7):
                     obs_pts_ego.append((rx + off * co, ry + off * so, half_w, False))
             else:
-                obs_pts_ego.append((rx, ry, max(half_l, half_w), bool(is_static_type)))
+                obs_pts_ego.append((rx, ry, max(half_l, half_w), bool(is_roadblock_struct)))
 
     blocked_ahead = False
     has_static_structure = False
@@ -605,7 +611,15 @@ def extract_homotopy_corridors(
         in_lane = (s_obs >= 1.0) & (s_obs <= 72.0) & ((np.abs(d_obs) - rad_arr) < 1.45)
         if np.any(in_lane):
             blocked_ahead = True
-            has_static_structure = bool(np.any(struct_arr[in_lane]))
+            # True roadblock structure must intrude into ego's body corridor (|d|-r < 1.15m) within ~5.5s lookahead
+            struct_s_lim = min(52.0, max(20.0, 5.5 * v0))
+            struct_hits = (
+                struct_arr
+                & (s_obs >= 1.0)
+                & (s_obs <= struct_s_lim)
+                & ((np.abs(d_obs) - rad_arr) < 1.15)
+            )
+            has_static_structure = bool(np.any(struct_hits))
             block_s_min = float(np.min(s_obs[in_lane] - rad_arr[in_lane]))
             block_s_max = float(np.max(s_obs[in_lane] + rad_arr[in_lane]))
             block_d_min = float(np.min(d_obs[in_lane] - rad_arr[in_lane]))

@@ -338,30 +338,46 @@ def run_interplan_benchmark(
             device,
         ),
     ) as pool:
+        order = {s.scenario_name: idx for idx, s in enumerate(selected)}
         for ptype in planners:
             csv_p = output_dir / f"interplan_{ptype}.csv"
+            tmp_csv_p = output_dir / f".interplan_{ptype}.csv.tmp"
+            rows: List[Dict[str, Any]] = []
+            done_names = set()
             if csv_p.exists():
                 df_p = pd.read_csv(csv_p)
                 if len(df_p) == len(selected):
                     print(f"[{ptype}] RESUMED | overall={df_p['score'].mean():.2f}", flush=True)
                     all_rows.extend(df_p.to_dict(orient="records"))
                     continue
+                if "scenario_name" in df_p.columns and len(df_p) > 0:
+                    valid_df = df_p[df_p["scenario_name"].isin(order)].drop_duplicates(subset=["scenario_name"])
+                    rows = valid_df.to_dict(orient="records")
+                    done_names = {r["scenario_name"] for r in rows}
+                    if done_names:
+                        print(f"[{ptype}] RESUMING {len(done_names)}/{len(selected)} completed scenarios", flush=True)
+
             t0 = time.perf_counter()
-            tasks = [(s.scenario_name, ptype) for s in selected]
+            pending = [s for s in selected if s.scenario_name not in done_names]
+            tasks = [(s.scenario_name, ptype) for s in pending]
             futs = [pool.submit(_eval_one_task, t) for t in tasks]
-            rows = []
             for i, fut in enumerate(cf.as_completed(futs), 1):
                 rows.append(fut.result())
                 if i % 4 == 0 or i == len(tasks):
                     print(
-                        f"  [{ptype:14s}] {i:2d}/{len(tasks)} ({time.perf_counter()-t0:.0f}s) "
+                        f"  [{ptype:14s}] {len(rows):2d}/{len(selected)} ({time.perf_counter()-t0:.0f}s) "
                         f"running_score={np.mean([x['score'] for x in rows]):.2f}",
                         flush=True,
                     )
-            order = {s.scenario_name: idx for idx, s in enumerate(selected)}
+                if i % 8 == 0 or i == len(tasks):
+                    rows_sorted = sorted(rows, key=lambda r: order[r["scenario_name"]])
+                    pd.DataFrame(rows_sorted).to_csv(tmp_csv_p, index=False)
+                    os.replace(tmp_csv_p, csv_p)
+
             rows.sort(key=lambda r: order[r["scenario_name"]])
             df_p = pd.DataFrame(rows)
-            df_p.to_csv(csv_p, index=False)
+            df_p.to_csv(tmp_csv_p, index=False)
+            os.replace(tmp_csv_p, csv_p)
             all_rows.extend(rows)
             print(
                 f"[{ptype}] DONE {len(rows)} in {time.perf_counter()-t0:.1f}s | OVERALL={df_p['score'].mean():.2f}",

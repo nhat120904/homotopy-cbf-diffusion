@@ -67,18 +67,15 @@ class HCDConfig:
 
 def _route_progress_score(traj_ego: np.ndarray, corridor: HomotopyCorridor) -> float:
     """Measure smooth forward progress along the corridor (0..4.0s) projected onto route direction."""
-    # Use 4.0s horizon displacement along corridor tangent
     p_end = traj_ego[39, :2]
     p_mid = traj_ego[19, :2]
     cl = corridor.centerline_ego
     if cl.shape[0] >= 2:
-        # Project endpoint onto corridor centerline arc length
         d2 = np.sum((cl - p_end[None, :]) ** 2, axis=-1)
         idx = int(np.argmin(d2))
         diffs = np.diff(cl[: idx + 1], axis=0)
         s_end = float(np.sum(np.hypot(diffs[:, 0], diffs[:, 1]))) if diffs.shape[0] > 0 else 0.0
         lat_err = float(np.sqrt(d2[idx]))
-        # Penalize straying wildly away from corridor centerline
         return s_end - 0.35 * max(0.0, lat_err - 1.2)
     return float(max(0.0, p_end[0]) + 0.3 * max(0.0, p_mid[0]))
 
@@ -356,9 +353,11 @@ def build_hcd_planner(
             v0_cur = float(ego_state.dynamic_car_state.speed)
 
             # Track sustained deadlock behind a stopped vehicle under green/unregulated flow
-            if nom_blocked and (not c0.red_light_ahead) and (v0_cur < 1.2):
+            # Only count when ego is truly near-stopped AND nominal DP itself predicts stalling (<4m in 4s)
+            b0_prog_4s = float(np.linalg.norm(ego_trajs[0, 39, :2]))
+            if nom_blocked and (not c0.red_light_ahead) and (v0_cur < 0.6) and (b0_prog_4s < 4.0):
                 self._stall_steps += 1
-            elif (v0_cur > 2.5) or (not nom_blocked) or c0.red_light_ahead:
+            elif (v0_cur > 1.0) or (b0_prog_4s > 6.0) or (not nom_blocked) or c0.red_light_ahead:
                 self._stall_steps = 0
 
             # Four objective, scenario-agnostic supervisory triggers:
@@ -447,6 +446,10 @@ def build_hcd_planner(
                     "end_std_4s": end_std,
                     "selected_mode": float(best_k),
                     "sup_active": float(supervisory_active),
+                    "evt_safety": float(evt_safety),
+                    "evt_route": float(evt_route),
+                    "evt_structure": float(evt_structure),
+                    "evt_deadlock": float(evt_deadlock),
                     "cbf_intervened": float(best_res.intervened),
                     "cbf_int_l2": float(best_res.intervention_l2),
                     "cbf_braked": float(best_res.braking_applied > 0.0),

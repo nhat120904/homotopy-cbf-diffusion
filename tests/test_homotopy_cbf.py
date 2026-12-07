@@ -13,7 +13,7 @@ from hcd.diffusion.homotopy_sampler import (
     _HomotopyGuidedDiTWrapper,
     check_homotopy_consistency,
 )
-from hcd.homotopy.corridors import DrivableAreaCache
+from hcd.homotopy.corridors import DrivableAreaCache, _frenet_project
 from hcd.safety.contingent_cbf import (
     SceneObstacles,
     shield_trajectory_cbf_qp,
@@ -214,3 +214,16 @@ def test_hcdp_wrapper_preserves_consistent_branches_and_anchors_flips():
     # Branch 2 (flipped across obstacle) anchored back toward negative y
     assert float(out_late[2, 0, 1:, 1].mean()) < 0.0
     assert wrapper.hcdp_triggered_count == 1
+
+
+def test_frenet_project_extrapolates_beyond_endpoints():
+    """Distant obstacles past the polyline tip must keep true longitudinal s instead of clamping to tip."""
+    centerline = np.stack([np.linspace(0.0, 45.0, 46), np.zeros(46)], axis=-1)
+    pts = np.array([[67.0, 0.5], [-8.0, -1.2], [20.0, 2.0]], dtype=np.float64)
+    s, d = _frenet_project(pts, centerline)
+    assert np.isclose(s[0], 67.0, atol=1e-4)
+    assert np.isclose(d[0], 0.5, atol=1e-4)
+    assert np.isclose(s[1], -8.0, atol=1e-4)
+    assert np.isclose(d[1], -1.2, atol=1e-4)
+    assert np.isclose(s[2], 20.0, atol=1e-4)
+    assert np.isclose(d[2], 2.0, atol=1e-4)

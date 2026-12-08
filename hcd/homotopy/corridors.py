@@ -332,6 +332,10 @@ def _frenet_project(points_xy: np.ndarray, centerline: np.ndarray) -> Tuple[np.n
     d2 = np.sum((points_xy[:, None, :] - centerline[None, :, :]) ** 2, axis=-1)
     idx = np.argmin(d2, axis=1)
     seg_idx = np.minimum(idx, centerline.shape[0] - 2)
+    rel0 = points_xy - centerline[seg_idx]
+    along0 = np.sum(rel0 * tangents[seg_idx], axis=-1)
+    # If point falls just behind an interior vertex, project onto preceding segment instead of clamping
+    seg_idx = np.where((seg_idx > 0) & (along0 < 0.0), seg_idx - 1, seg_idx)
     rel = points_xy - centerline[seg_idx]
     t_vec = tangents[seg_idx]
     n_vec = np.stack([-t_vec[:, 1], t_vec[:, 0]], axis=-1)  # left normal

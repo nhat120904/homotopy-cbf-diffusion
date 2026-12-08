@@ -270,12 +270,18 @@ def build_hcd_planner(
                         t_right = _recompute_headings(base_ego[:, :2] - (2.8 * ramp)[:, None] * left_n)
                         ego_trajs = np.stack([base_ego, t_yield, t_left, t_right][:K], axis=0)
                 else:
+                    ped_xy = (
+                        obstacles.dyn_init_xy[obstacles.dyn_is_ped]
+                        if obstacles.dyn_init_xy.shape[0] > 0 and np.any(obstacles.dyn_is_ped)
+                        else None
+                    )
                     ego_trajs, nbr_trajs, hcdp_triggers = sample_homotopy_parallel_diffusion(
                         decoder=self._planner.decoder,
                         encoder_outputs=enc_out,
                         norm_inputs=norm_inputs,
                         corridors=corridors,
                         obstacle_xyr_ego=obstacles.static_disks,
+                        ped_xy_ego=ped_xy,
                         t_off=self.hcd_cfg.t_off,
                         diffusion_steps=self.hcd_cfg.diffusion_steps,
                         warm_start_alpha=self.hcd_cfg.warm_start_alpha,

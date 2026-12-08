@@ -11,11 +11,14 @@ from shapely.geometry import box as shp_box
 from diffusion_planner.model.diffusion_utils import dpm_solver_pytorch as dpm
 from hcd.diffusion.homotopy_sampler import (
     _HomotopyGuidedDiTWrapper,
+    _lateral_only_homotopy_project,
     check_homotopy_consistency,
 )
 from hcd.homotopy.corridors import DrivableAreaCache, _frenet_project
 from hcd.safety.contingent_cbf import (
+    CBFConfig,
     SceneObstacles,
+    _evaluate_barriers,
     shield_trajectory_cbf_qp,
 )
 
@@ -227,3 +230,76 @@ def test_frenet_project_extrapolates_beyond_endpoints():
     assert np.isclose(d[1], -1.2, atol=1e-4)
     assert np.isclose(s[2], 20.0, atol=1e-4)
     assert np.isclose(d[2], 2.0, atol=1e-4)
+
+
+def test_hcdp_detects_pedestrian_surge_snapback():
+    """HCDP detects crossing-pedestrian surge while leaving open road untouched."""
+    x = np.linspace(1.0, 40.0, 60)
+    nom = np.stack([x, np.zeros_like(x)], axis=-1)
+    ref_yield = np.stack([np.linspace(0.5, 9.0, 60), np.zeros(60)], axis=-1)
+    pred_surge = np.stack([np.linspace(0.5, 16.0, 60), np.zeros(60)], axis=-1)
+    pred_yield = np.stack([np.linspace(0.5, 9.5, 60), np.zeros(60)], axis=-1)
+    ped = np.array([[12.0, 0.5]], dtype=np.float64)
+
+    assert check_homotopy_consistency(pred_surge, ref_yield, nom, obstacle_xyr_ego=None, ped_xy_ego=ped) is False
+    assert check_homotopy_consistency(pred_yield, ref_yield, nom, obstacle_xyr_ego=None, ped_xy_ego=ped) is True
+    assert check_homotopy_consistency(pred_surge, ref_yield, nom, obstacle_xyr_ego=None, ped_xy_ego=None) is True
+
+
+def test_lateral_only_homotopy_projection_preserves_longitudinal_braking():
+    """Lateral-only H-signature projection shifts y(s_DiT) while strictly preserving DiT longitudinal braking."""
+    lane_cl = np.stack([np.linspace(0.0, 60.0, 61), np.zeros(61)], axis=-1)
+    # Reference moves 0..40m with smooth shift to y=+3.5m over s in [15..35]m
+    s_ref = np.linspace(0.5, 40.0, 60)
+    u = np.clip((s_ref - 10.0) / 10.0, 0.0, 1.0)
+    d_ref = 3.5 * (3.0 * u * u - 2.0 * u * u * u)
+    ref_xy = np.stack([s_ref, d_ref], axis=-1)
+
+    # Case 1: DiT brakes early for an oncoming vehicle (stops at x=8m) -> must preserve longitudinal stop!
+    pred_braked = np.stack([np.linspace(0.2, 8.0, 60), np.zeros(60)], axis=-1)
+    proj_braked = _lateral_only_homotopy_project(pred_braked, ref_xy, lane_cl, rho_lat=0.05)
+    assert float(np.max(proj_braked[:, 0])) <= 8.5
+
+    # Case 2: DiT drives straight through blocked lane (x=0.5..40m, y=0.1m) -> shifts y >= 3.0m while keeping x(t)!
+    pred_straight = np.stack([s_ref, np.full(60, 0.1)], axis=-1)
+    proj_bypass = _lateral_only_homotopy_project(pred_straight, ref_xy, lane_cl, rho_lat=0.05)
+    assert np.allclose(proj_bypass[:, 0], s_ref, atol=0.15)
+    mid_mask = (proj_bypass[:, 0] >= 20.0) & (proj_bypass[:, 0] <= 35.0)
+    assert float(np.min(proj_bypass[mid_mask, 1])) >= 3.0
+
+
+def test_curvature_aware_dac_margin_protects_lane_change_without_choking_straight():
+    """Curved high-alat trajectory near road edge triggers preemptive CBF; straight line at y=0 uses base 0.02m."""
+    cfg = CBFConfig()
+    # Narrow straight road [-1.18, +1.18]: ego half-width 1.15 -> corner sd = 0.03m >= dac_corner_margin_m (0.02)
+    narrow_cache = _make_corridor_drivable_cache(xmin=-10.0, xmax=90.0, ymin=-1.18, ymax=1.18)
+    straight = _make_straight_traj(speed=8.0, T=40, y_const=0.0)
+    cidx = np.arange(0, 40)
+    obs_empty = SceneObstacles(
+        static_disks=np.zeros((0, 3)),
+        dyn_cv_disks=np.zeros((0, 40, 3)),
+        dyn_is_ped=np.zeros(0, dtype=bool),
+        dyn_is_behind=np.zeros(0, dtype=bool),
+        dyn_is_oncoming=np.zeros(0, dtype=bool),
+        dyn_init_xy=np.zeros((0, 2)),
+        dyn_init_vxy=np.zeros((0, 2)),
+    )
+    _, _, dac_straight, _, _, _ = _evaluate_barriers(
+        straight, (0.0, 0.0, 0.0), obs_empty, np.zeros((0, 40, 3)), narrow_cache, cfg, cidx
+    )
+    assert dac_straight == 0.0
+
+    # Curved S-bend lane change approaching y=+3.5 road edge -> high a_lat raises m_road > 0.02 and triggers CBF
+    t = np.arange(1, 41, dtype=np.float64) * 0.1
+    u = np.clip(t / 3.0, 0.0, 1.0)
+    y_curve = 2.28 * (3.0 * u * u - 2.0 * u * u * u)  # corner reaches y ~ 3.43 in a [-5, +3.5] box (sd ~ 0.07m)
+    xy = np.stack([8.0 * t, y_curve], axis=-1)
+    diffs = np.diff(np.vstack([np.zeros((1, 2)), xy]), axis=0)
+    nrms = np.maximum(np.hypot(diffs[:, 0], diffs[:, 1]), 1e-6)
+    curved = np.concatenate([xy, diffs / nrms[:, None]], axis=-1)
+    edge_cache = _make_corridor_drivable_cache(xmin=-10.0, xmax=90.0, ymin=-5.0, ymax=3.50)
+    _, _, dac_curve, min_cl_curve, _, act_curve = _evaluate_barriers(
+        curved, (0.0, 0.0, 0.0), obs_empty, np.zeros((0, 40, 3)), edge_cache, cfg, cidx
+    )
+    assert dac_curve > 0.0 or min_cl_curve < cfg.trigger_margin_m
+    assert len(act_curve) > 0

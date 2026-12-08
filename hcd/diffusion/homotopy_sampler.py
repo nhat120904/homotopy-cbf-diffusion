@@ -26,7 +26,7 @@ import numpy as np
 import torch
 
 from diffusion_planner.model.diffusion_utils import dpm_solver_pytorch as dpm
-from hcd.homotopy.corridors import HomotopyCorridor
+from hcd.homotopy.corridors import HomotopyCorridor, _frenet_project
 
 
 def _signed_side_of_polyline(poly_xy: np.ndarray, obs_xy: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -59,17 +59,28 @@ def check_homotopy_consistency(
     nom_xy_ego: np.ndarray,
     obstacle_xyr_ego: Optional[np.ndarray] = None,
     horizon_steps: int = 40,
+    ped_xy_ego: Optional[np.ndarray] = None,
 ) -> bool:
     """Return True iff `pred_xy_ego` remains in the same topological homotopy class as `ref_xy_ego`.
 
-    Pure topological obstacle-passing side invariant (completely scenario-agnostic):
-      For every static obstacle within `[1.0, 35.0] m` along `ref_xy_ego` that the guided
-      corridor passes cleanly on one side (`|side_ref| >= r_obs + 0.75`), the unguided final
-      DiT prediction `pred_xy_ego` must remain on the same side (`side_pred * side_ref > 0`)
-      and not collapse into the obstacle's collision core.
-      When no obstacles define a topological split (e.g., open road or moving traffic lane
-      changes), returns True so DiT performs 100% unguided manifold polish.
+    Pure topological obstacle-passing side + crossing-pedestrian yield invariant:
+      1. Crossing-pedestrian yield consistency: if `ref_xy_ego` yields before a pedestrian in
+         `[0.5, 30.0] m`, `pred_xy_ego` must not surge past the pedestrian.
+      2. Obstacle-passing side invariant: for every static obstacle within `[1.0, 35.0] m` along
+         `ref_xy_ego` that the guided corridor passes cleanly on one side (`|side_ref| >= r_obs + 0.75`),
+         the unguided final DiT prediction `pred_xy_ego` must remain on the same side (`side_pred * side_ref > 0`)
+         and not collapse into the obstacle's collision core.
     """
+    if ped_xy_ego is not None and ped_xy_ego.shape[0] > 0:
+        H_ped = min(45, pred_xy_ego.shape[0], ref_xy_ego.shape[0])
+        if H_ped >= 2:
+            ref_x_max = float(np.max(ref_xy_ego[:H_ped, 0]))
+            pred_x_max = float(np.max(pred_xy_ego[:H_ped, 0]))
+            for px, py in ped_xy_ego:
+                if 0.5 <= float(px) <= 30.0 and abs(float(py)) <= 5.5:
+                    if ref_x_max < float(px) - 1.5 and pred_x_max > float(px) - 0.5:
+                        return False
+
     if obstacle_xyr_ego is None or obstacle_xyr_ego.shape[0] == 0:
         return True
 
@@ -101,6 +112,64 @@ def check_homotopy_consistency(
     return True
 
 
+def _lateral_only_homotopy_project(
+    pred_xy_ego: np.ndarray,
+    ref_xy_ego: np.ndarray,
+    lane_cl_ego: np.ndarray,
+    rho_lat: float,
+) -> np.ndarray:
+    """Project `pred_xy_ego` laterally onto the homotopy corridor `ref_xy_ego` at DiT's own
+    longitudinal progress `s_pred(t)`, preserving 100% of DiT's longitudinal braking/yielding.
+    """
+    T = pred_xy_ego.shape[0]
+    if T == 0 or lane_cl_ego.shape[0] < 2:
+        out = np.zeros((T, 4), dtype=np.float64)
+        out[:, :2] = pred_xy_ego[:, :2]
+        out[:, 2] = 1.0
+        return out
+
+    s_ref, d_ref = _frenet_project(ref_xy_ego[:T], lane_cl_ego)
+    s_pred, d_pred = _frenet_project(pred_xy_ego[:T], lane_cl_ego)
+    s_ref_mono = np.maximum.accumulate(s_ref)
+    d_tgt = np.interp(s_pred, s_ref_mono, d_ref)
+    d_new = float(rho_lat) * d_pred + (1.0 - float(rho_lat)) * d_tgt
+
+    diffs = np.diff(lane_cl_ego, axis=0)
+    seg_len = np.maximum(np.hypot(diffs[:, 0], diffs[:, 1]), 1e-6)
+    s_cl = np.concatenate([[0.0], np.cumsum(seg_len)])
+    tang = np.vstack([diffs / seg_len[:, None], (diffs[-1] / seg_len[-1])[None, :]])
+
+    cx = (
+        np.interp(s_pred, s_cl, lane_cl_ego[:, 0])
+        + np.maximum(0.0, s_pred - s_cl[-1]) * tang[-1, 0]
+        + np.minimum(0.0, s_pred - s_cl[0]) * tang[0, 0]
+    )
+    cy = (
+        np.interp(s_pred, s_cl, lane_cl_ego[:, 1])
+        + np.maximum(0.0, s_pred - s_cl[-1]) * tang[-1, 1]
+        + np.minimum(0.0, s_pred - s_cl[0]) * tang[0, 1]
+    )
+    tx = np.interp(s_pred, s_cl, tang[:, 0])
+    ty = np.interp(s_pred, s_cl, tang[:, 1])
+    t_nrm = np.maximum(np.hypot(tx, ty), 1e-6)
+    tx /= t_nrm
+    ty /= t_nrm
+    xy_new = np.stack([cx + d_new * (-ty), cy + d_new * tx], axis=-1)
+
+    ext = np.vstack([np.zeros((1, 2), dtype=np.float64), xy_new])
+    dxy = np.diff(ext, axis=0)
+    dn = np.hypot(dxy[:, 0], dxy[:, 1])
+    cs = np.zeros((T, 2), dtype=np.float64)
+    lc, ls = 1.0, 0.0
+    for i in range(T):
+        if dn[i] > 2e-2:
+            lc = float(dxy[i, 0] / dn[i])
+            ls = float(dxy[i, 1] / dn[i])
+        cs[i, 0] = lc
+        cs[i, 1] = ls
+    return np.concatenate([xy_new, cs], axis=-1)
+
+
 class _HomotopyGuidedDiTWrapper(torch.nn.Module):
     """Wraps frozen `decoder.dit` with early-time posterior guidance + final-step HCDP verification."""
 
@@ -113,6 +182,9 @@ class _HomotopyGuidedDiTWrapper(torch.nn.Module):
         ref_ego_phys: np.ndarray,  # (K, T, 2) physical ego-frame corridor references
         guidance_lambdas: torch.Tensor,  # (K,) per-branch guidance strength (0 for nominal)
         obstacle_xyr_ego: Optional[np.ndarray] = None,  # (M, 3) physical obstacles for homotopy check
+        ped_xy_ego: Optional[np.ndarray] = None,  # (Np, 2) crossing pedestrian positions for yield check
+        bypass_mask: Optional[List[bool]] = None,  # (K,) True for valid obstacle-punctured bypasses
+        lane_cl_ego: Optional[np.ndarray] = None,  # (M, 2) lane centerline for lateral-only HCDP
         t_off: float = 0.003,
         pos_only_weight: float = 0.85,
     ) -> None:
@@ -125,6 +197,13 @@ class _HomotopyGuidedDiTWrapper(torch.nn.Module):
         self.ref_ego_phys = ref_ego_phys
         self.guidance_lambdas = guidance_lambdas
         self.obstacle_xyr_ego = obstacle_xyr_ego
+        self.ped_xy_ego = ped_xy_ego
+        self.bypass_mask = (
+            list(bypass_mask)
+            if bypass_mask is not None
+            else [False] * int(guidance_lambdas.shape[0])
+        )
+        self.lane_cl_ego = lane_cl_ego
         self.t_off = float(t_off)
         self.pos_only_weight = float(pos_only_weight)
         self.hcdp_triggered_count: int = 0
@@ -157,8 +236,27 @@ class _HomotopyGuidedDiTWrapper(torch.nn.Module):
                     ref_xy_ego=self.ref_ego_phys[k],
                     nom_xy_ego=nom_phys,
                     obstacle_xyr_ego=self.obstacle_xyr_ego,
+                    ped_xy_ego=self.ped_xy_ego,
                 )
-                if not consistent:
+                is_bypass = bool(self.bypass_mask[k]) and (self.lane_cl_ego is not None) and (self.lane_cl_ego.shape[0] >= 2)
+                if is_bypass:
+                    H_lat = min(60, out_phys.shape[1], self.ref_ego_phys.shape[1])
+                    s_ref, d_ref = _frenet_project(self.ref_ego_phys[k, :H_lat], self.lane_cl_ego)
+                    s_pred, d_pred = _frenet_project(out_phys[k, :H_lat], self.lane_cl_ego)
+                    d_tgt = np.interp(s_pred, np.maximum.accumulate(s_ref), d_ref)
+                    denom = float(d_tgt @ d_tgt)
+                    rms_tgt = float(np.sqrt(denom / max(len(d_tgt), 1)))
+                    rho_lat = float(np.clip((d_pred @ d_tgt) / (denom + 1e-6), 0.0, 1.0)) if denom > 1.0 else 1.0
+                    if (not consistent) or (rms_tgt >= 1.2 and rho_lat < 0.45):
+                        self.hcdp_triggered_count += 1
+                        proj_phys = _lateral_only_homotopy_project(
+                            out_phys[k], self.ref_ego_phys[k], self.lane_cl_ego, rho_lat=min(rho_lat, 0.35)
+                        )
+                        dummy_1 = torch.zeros((1, P, T_plus_1, 4), dtype=out_4.dtype, device=out_4.device)
+                        dummy_1[0, 0, 0, 2] = 1.0
+                        dummy_1[0, 0, 1:, :] = torch.from_numpy(proj_phys.astype(np.float32)).to(out_4.device)
+                        out_4[k, 0, 1:, :] = self.state_normalizer(dummy_1)[0, 0, 1:, :]
+                elif not consistent:
                     self.hcdp_triggered_count += 1
                     w_hold = lk / (lk + 2.5)
                     ego_anchored = 0.65 * x_4[k, 0, 1:, :] + 0.35 * ego_tgt[k]
@@ -190,6 +288,7 @@ def sample_homotopy_parallel_diffusion(
     norm_inputs: Dict[str, Any],
     corridors: List[HomotopyCorridor],
     obstacle_xyr_ego: Optional[np.ndarray] = None,
+    ped_xy_ego: Optional[np.ndarray] = None,
     t_off: float = 0.003,
     diffusion_steps: int = 10,
     warm_start_alpha: float = 0.25,
@@ -261,6 +360,7 @@ def sample_homotopy_parallel_diffusion(
         lambdas = torch.tensor(
             [float(c.guidance_strength) for c in corridors], dtype=torch.float32, device=device
         )
+        bypass_mask = [bool(k >= 2 and c.blocked_ahead and c.valid) for k, c in enumerate(corridors)]
         hcdp_wrapper = _HomotopyGuidedDiTWrapper(
             dit=dec.dit,
             noise_schedule=noise_schedule,
@@ -269,6 +369,9 @@ def sample_homotopy_parallel_diffusion(
             ref_ego_phys=ref_ego_np[:, :, :2],
             guidance_lambdas=lambdas,
             obstacle_xyr_ego=obstacle_xyr_ego,
+            ped_xy_ego=ped_xy_ego,
+            bypass_mask=bypass_mask,
+            lane_cl_ego=corridors[0].centerline_ego if corridors else None,
             t_off=t_off,
         )
         wrapped_dit: torch.nn.Module = hcdp_wrapper

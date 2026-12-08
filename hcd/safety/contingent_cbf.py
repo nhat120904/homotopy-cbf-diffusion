@@ -51,6 +51,11 @@ class CBFConfig:
     vehicle_dyn_margin_m: float = 0.38
     ped_margin_m: float = 0.72
     dac_corner_margin_m: float = 0.02  # keeps all 4 Pacifica corners inside drivable polygon without narrow-road squeeze
+    dac_gamma: float = 0.35  # discrete-time CBF decay rate for drivable area invariance
+    obs_gamma: float = 0.45  # discrete-time CBF decay rate for obstacle avoidance
+    dac_lqr_alat_gain: float = 0.045  # curvature/lateral-accel margin for closed-loop LQR tracking error
+    dac_lqr_speed_gain: float = 0.005  # speed coupling when turning onto drivable edge
+    dac_lqr_margin_cap_m: float = 0.11
     ens_uncertainty_gain: float = 0.25  # multi-branch neighbor dispersion -> contingency tube inflation
     ens_uncertainty_cap_m: float = 0.35
     # Lateral B-spline QP parameters
@@ -483,19 +488,45 @@ def _evaluate_barriers(
                     push = diff[j_min] / nrm
                     active_constraints.append((int(t), push, max(0.0, 0.10 - h_min)))
 
-    # 3. Exact 4-corner Drivable-Area Polygon CBF (matches nuPlan DAC metric on sharp turns!)
+    # 3. Curvature-Aware Discrete-Time Drivable-Area Polygon CBF (matches nuPlan DAC + LQR curve tracking error!)
     cs_all = sub[:, 2:4]
     cs_all = cs_all / np.maximum(np.linalg.norm(cs_all, axis=-1, keepdims=True), 1e-6)
+    a_lat = np.zeros(H, dtype=np.float64)
+    v_mag = np.zeros(H, dtype=np.float64)
+    if H >= 3:
+        pts_ext = np.vstack([np.zeros((1, 2), dtype=np.float64), sub[:, :2]])
+        vel = np.diff(pts_ext, axis=0) / cfg.dt
+        v_mag = np.hypot(vel[:, 0], vel[:, 1])
+        acc = np.zeros((H, 2), dtype=np.float64)
+        acc[2:] = np.diff(vel[1:], axis=0) / cfg.dt
+        acc[1] = acc[2]
+        acc[0] = acc[1]
+        left_n_sub = np.stack([-cs_all[:, 1], cs_all[:, 0]], axis=-1)
+        a_lat_raw = np.abs(np.sum(acc * left_n_sub, axis=-1))
+        a_lat = np.convolve(np.pad(a_lat_raw, 1, mode="edge"), [0.25, 0.5, 0.25], mode="valid")
+
+    h_dac_prev: Optional[float] = None
+    t_prev: Optional[int] = None
     for t in check_indices:
         cx_t, cy_t = float(sub[t, 0]), float(sub[t, 1])
         ct, st = float(cs_all[t, 0]), float(cs_all[t, 1])
+        turn_factor = min(1.0, float(a_lat[t]) / 0.35)
+        m_road_t = cfg.dac_corner_margin_m + min(
+            cfg.dac_lqr_margin_cap_m,
+            (cfg.dac_lqr_alat_gain * float(a_lat[t]) + cfg.dac_lqr_speed_gain * float(v_mag[t])) * turn_factor,
+        )
+        dt_steps = max(1, int(t) - t_prev) if t_prev is not None else 1
+        dac_decay = (1.0 - cfg.dac_gamma) ** dt_steps
+        h_dac_step = 10.0
         for c_i in range(4):
             lx, ly = float(EGO_CORNERS_LOCAL[c_i, 0]), float(EGO_CORNERS_LOCAL[c_i, 1])
             px_e = cx_t + lx * ct - ly * st
             py_e = cy_t + lx * st + ly * ct
             pg = ego_to_global(np.array([px_e, py_e], dtype=np.float64), ego_pose)
             sd = drivable_cache.signed_distance(float(pg[0]), float(pg[1]))
-            h_dac = sd - cfg.dac_corner_margin_m
+            h_dac = sd - m_road_t
+            if h_dac < h_dac_step:
+                h_dac_step = h_dac
             if h_dac < min_clear:
                 min_clear = h_dac
             if h_dac < 0.0:
@@ -505,9 +536,14 @@ def _evaluate_barriers(
                 if np.hypot(n_g[0], n_g[1]) > 1e-4:
                     nx = n_g[0] * c_inv - n_g[1] * s_inv
                     ny = n_g[0] * s_inv + n_g[1] * c_inv
-                    active_constraints.append(
-                        (int(t), np.array([nx, ny], dtype=np.float64), max(0.0, 0.08 - (sd2 - cfg.dac_corner_margin_m)))
-                    )
+                    h_cur2 = sd2 - m_road_t
+                    def_buf = max(0.0, 0.08 - h_cur2)
+                    def_cbf = max(0.0, dac_decay * h_dac_prev - h_cur2 + 0.02) if h_dac_prev is not None else 0.0
+                    deficit = max(def_buf, def_cbf)
+                    if deficit > 1e-4:
+                        active_constraints.append((int(t), np.array([nx, ny], dtype=np.float64), deficit))
+        h_dac_prev = h_dac_step
+        t_prev = int(t)
 
     return max_stat_viol, max_dyn_viol, max_dac_viol, min_clear, min_dyn_clear, active_constraints
 
@@ -583,8 +619,8 @@ def shield_trajectory_cbf_qp(
     H = min(cfg.horizon_steps, traj_ego.shape[0])
     T_total = traj_ego.shape[0]
 
-    # Dense checkpoints in first 1.5s, every 0.2s from 1.5s to 4.0s
-    check_idx = np.unique(np.concatenate([np.arange(0, min(15, H)), np.arange(15, H, 2)]))
+    # Dense checkpoints in first 2.0s, every 0.2s from 2.0s to 4.0s
+    check_idx = np.unique(np.concatenate([np.arange(0, min(20, H)), np.arange(20, H, 2)]))
     diff_nbr_disks = _build_diffusion_nbr_disks(
         nbr_traj_k,
         nbr_valid,

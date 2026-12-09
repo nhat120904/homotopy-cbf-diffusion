@@ -147,7 +147,7 @@ def _download_zip_entry_direct(
     zip_size: int,
     info: zipfile.ZipInfo,
     dst: Path,
-    max_retries: int = 6,
+    max_retries: int = 10,
 ) -> Path:
     """Download & decompress one ZIP entry in ONE keep-alive HTTP Range request with CRC32 verification."""
     if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
@@ -167,7 +167,7 @@ def _download_zip_entry_direct(
                 url,
                 headers={"Range": f"bytes={start}-{end}"},
                 stream=True,
-                timeout=(20, 120),
+                timeout=(30, 300),
             ) as resp:
                 resp.raise_for_status()
                 hdr_buf = bytearray()
@@ -635,6 +635,11 @@ def main() -> None:
         default=None,
         help="Optional directory to persistently keep matched .db files downloaded from S3 for offline reuse",
     )
+    ap.add_argument(
+        "--scan-only",
+        action="store_true",
+        help="Only scan S3 chunks to populate manifest and cache matched DBs without simulating",
+    )
     ap.add_argument("--chunk-size", type=int, default=30, help="Number of .db files scanned per S3 chunk")
     ap.add_argument("--workers", type=int, default=4, help="Parallel simulation workers (use 10 on Colab Pro L4, 5-6 on Mac)")
     ap.add_argument("--dl-workers", type=int, default=12, help="Parallel HTTP keep-alive S3 download threads")
@@ -743,7 +748,7 @@ def main() -> None:
         print(f"[RESUME] Loaded {len(done_rows)} completed (token, planner) rows from {csv_path.name}", flush=True)
 
     pool: Optional[cf.ProcessPoolExecutor] = None
-    if args.workers > 1:
+    if args.workers > 1 and not args.scan_only:
         pool = cf.ProcessPoolExecutor(
             max_workers=args.workers,
             mp_context=mp.get_context("spawn"),
@@ -864,7 +869,7 @@ def main() -> None:
                             toks = manifest[name]
                             if not toks:
                                 continue
-                            all_done = all((t, p) in done_keys for t in toks for p in args.planners)
+                            all_done = args.scan_only or all((t, p) in done_keys for t in toks for p in args.planners)
                             cached_ok = (args.cache_db_dir is None) or (args.cache_db_dir / name).exists()
                             if all_done and cached_ok:
                                 continue
@@ -897,7 +902,7 @@ def main() -> None:
                         flush=True,
                     )
 
-                    if matched_pairs:
+                    if matched_pairs and not args.scan_only:
                         if args.max_scenarios > 0:
                             rem = max(1, args.max_scenarios - total_eval_tokens)
                             trimmed = []

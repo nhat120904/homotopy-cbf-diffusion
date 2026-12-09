@@ -249,33 +249,51 @@ def _fetch_and_scan_chunk(
     target_tokens: Set[str],
     manifest: Dict[str, List[str]],
     dl_workers: int,
+    cache_dir: Optional[Path] = None,
 ) -> Tuple[List[Tuple[Path, List[str]]], List[Path]]:
-    """Download a chunk of `.db` entries in parallel, scan SQLite tokens, delete non-matching DBs immediately."""
+    """Download a chunk of `.db` entries in parallel, scan SQLite tokens, keep matched DBs if cache_dir set."""
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
 
-    def _one(info: zipfile.ZipInfo) -> Tuple[str, Optional[Path], List[str]]:
+    def _one(info: zipfile.ZipInfo) -> Tuple[str, Optional[Path], List[str], bool]:
         fname = Path(info.filename).name
+        cache_dst = (cache_dir / fname) if cache_dir is not None else None
+        if cache_dst is not None and cache_dst.exists():
+            toks = manifest.get(fname)
+            if toks is None:
+                toks = _find_matching_tokens_in_db(cache_dst, target_tokens)
+            if toks:
+                return fname, cache_dst, toks, False
+            return fname, None, [], False
+
         dst = work_dir / fname
         _download_zip_entry_direct(url, zip_size, info, dst)
         toks = manifest.get(fname)
         if toks is None:
             toks = _find_matching_tokens_in_db(dst, target_tokens)
         if toks:
-            return fname, dst, toks
+            if cache_dst is not None:
+                tmp_cache = cache_dir / f".tmp_{fname}_{threading.get_ident()}"
+                shutil.move(str(dst), str(tmp_cache))
+                os.replace(tmp_cache, cache_dst)
+                return fname, cache_dst, toks, False
+            return fname, dst, toks, True
         dst.unlink(missing_ok=True)
-        return fname, None, []
+        return fname, None, [], False
 
     matched_pairs: List[Tuple[Path, List[str]]] = []
-    downloaded_paths: List[Path] = []
+    temp_paths: List[Path] = []
     with cf.ThreadPoolExecutor(max_workers=max(1, dl_workers)) as dl_pool:
         futs = [dl_pool.submit(_one, info) for info in entry_infos]
         for fut in cf.as_completed(futs):
-            fname, dst_opt, toks = fut.result()
+            fname, dst_opt, toks, is_temp = fut.result()
             manifest[fname] = toks
             if dst_opt is not None:
                 matched_pairs.append((dst_opt, toks))
-                downloaded_paths.append(dst_opt)
+                if is_temp:
+                    temp_paths.append(dst_opt)
     matched_pairs.sort(key=lambda x: x[0].name)
-    return matched_pairs, downloaded_paths
+    return matched_pairs, temp_paths
 
 
 def _load_split_yaml(split: str, dp_repo_root: Path) -> Tuple[List[str], Set[str], int, float]:
@@ -611,6 +629,12 @@ def main() -> None:
     ap.add_argument("--maps-root", type=Path, default=Path.home() / "nuplan_workspace/dataset/maps/nuplan-maps-v1.0")
     ap.add_argument("--ckpt-dir", type=Path, default=Path.home() / "nuplan_workspace/checkpoints/diffusion_planner")
     ap.add_argument("--local-db-dir", type=Path, default=None, help="Optional directory if full split DBs are already local")
+    ap.add_argument(
+        "--cache-db-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to persistently keep matched .db files downloaded from S3 for offline reuse",
+    )
     ap.add_argument("--chunk-size", type=int, default=30, help="Number of .db files scanned per S3 chunk")
     ap.add_argument("--workers", type=int, default=4, help="Parallel simulation workers (use 10 on Colab Pro L4, 5-6 on Mac)")
     ap.add_argument("--dl-workers", type=int, default=12, help="Parallel HTTP keep-alive S3 download threads")
@@ -797,6 +821,34 @@ def main() -> None:
             )
 
             total_eval_tokens = len({t for t, p in done_keys if p == args.planners[0]})
+            if args.cache_db_dir is not None:
+                args.cache_db_dir.mkdir(parents=True, exist_ok=True)
+                missing_cached = [
+                    info
+                    for info in entry_infos
+                    if manifest.get(Path(info.filename).name)
+                    and not (args.cache_db_dir / Path(info.filename).name).exists()
+                ]
+                if missing_cached:
+                    print(
+                        f"[CACHE] Backfilling {len(missing_cached)} previously matched DBs into {args.cache_db_dir}...",
+                        flush=True,
+                    )
+                    with cf.ThreadPoolExecutor(max_workers=max(1, args.dl_workers)) as bf_pool:
+                        bf_futs = [
+                            bf_pool.submit(
+                                _download_zip_entry_direct,
+                                zip_url,
+                                zip_size,
+                                info,
+                                args.cache_db_dir / Path(info.filename).name,
+                            )
+                            for info in missing_cached
+                        ]
+                        for fut in cf.as_completed(bf_futs):
+                            fut.result()
+                    print(f"[CACHE] Backfill complete ({len(missing_cached)} DBs cached).", flush=True)
+
             work_dir = Path(tempfile.mkdtemp(prefix="nuplan_s3_chunk_"))
             try:
                 for c_idx in range(0, len(entry_infos), args.chunk_size):
@@ -812,7 +864,9 @@ def main() -> None:
                             toks = manifest[name]
                             if not toks:
                                 continue
-                            if all((t, p) in done_keys for t in toks for p in args.planners):
+                            all_done = all((t, p) in done_keys for t in toks for p in args.planners)
+                            cached_ok = (args.cache_db_dir is None) or (args.cache_db_dir / name).exists()
+                            if all_done and cached_ok:
                                 continue
                         infos_to_fetch.append(info)
 
@@ -828,6 +882,7 @@ def main() -> None:
                         target_tokens,
                         manifest,
                         dl_workers=args.dl_workers,
+                        cache_dir=args.cache_db_dir,
                     )
                     tmp_man = manifest_path.with_suffix(".json.tmp")
                     tmp_man.write_text(json.dumps(manifest, indent=1))

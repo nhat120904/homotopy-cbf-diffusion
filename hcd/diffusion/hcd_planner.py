@@ -30,9 +30,24 @@ from hcd.homotopy.corridors import (
 from hcd.safety.contingent_cbf import (
     CBFConfig,
     CBFShieldResult,
+    _recompute_headings,
+    _retime_trajectory_longitudinal,
     extract_scene_obstacles,
     shield_trajectory_cbf_qp,
 )
+
+
+def lateral_offsets(base_ego: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Construct smooth quintic lateral offset branches (+-2.8m) from a nominal DP trajectory."""
+    cs = base_ego[:, 2:4]
+    cs = cs / np.maximum(np.linalg.norm(cs, axis=-1, keepdims=True), 1e-6)
+    left_n = np.stack([-cs[:, 1], cs[:, 0]], axis=-1)
+    s_est = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(base_ego[:, 0]), np.diff(base_ego[:, 1])))])
+    u = np.clip(s_est / 18.0, 0.0, 1.0)
+    ramp = u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+    t_left = _recompute_headings(base_ego[:, :2] + (2.8 * ramp)[:, None] * left_n)
+    t_right = _recompute_headings(base_ego[:, :2] - (2.8 * ramp)[:, None] * left_n)
+    return t_left, t_right
 
 
 @dataclass
@@ -41,6 +56,7 @@ class HCDConfig:
 
     mode_variant: str = "hcd_full"  # "dp_single_cbf" | "hcd_no_cbf" | "hcd_no_homotopy" | "hcd_full" | "dp_high_noise_cbf" | "dp_pdm_offset_cbf" | "dp_corridor_direct_cbf"
     enable_homotopy: bool = True
+    enable_hcdp: bool = True
     enable_cbf: bool = True
     enable_supervisory_gate: bool = True
     stall_trigger_steps: int = 20  # 2.0 s @ 10 Hz sustained stall -> deadlock event
@@ -108,10 +124,11 @@ def build_hcd_planner(
             enable_cbf=True,
             single_mode_only=False,
         )
-    elif variant == "hcd_full":
+    elif variant in ("hcd_full", "hcd_no_hcdp"):
         hcfg = HCDConfig(
             mode_variant=variant,
             enable_homotopy=True,
+            enable_hcdp=variant != "hcd_no_hcdp",
             enable_cbf=True,
             single_mode_only=False,
         )
@@ -250,24 +267,11 @@ def build_hcd_planner(
                         )
                     else:
                         # PDM-style post-hoc lateral/braking offsets on top of nominal DP trajectory
-                        from hcd.safety.contingent_cbf import (
-                            _recompute_headings,
-                            _retime_trajectory_longitudinal,
-                        )
-
                         v0_cur = float(ego_state.dynamic_car_state.speed)
                         t_yield = _retime_trajectory_longitudinal(
                             base_ego, v0=v0_cur, decel_rate=2.0, hold_steps=30, cfg=self.cbf_cfg, speed_limit=corridors[0].speed_limit
                         )
-                        # Smooth quintic lateral shifts (+2.8m left, -2.8m right) starting cleanly at (0, 0)
-                        cs = base_ego[:, 2:4]
-                        cs = cs / np.maximum(np.linalg.norm(cs, axis=-1, keepdims=True), 1e-6)
-                        left_n = np.stack([-cs[:, 1], cs[:, 0]], axis=-1)
-                        s_est = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(base_ego[:, 0]), np.diff(base_ego[:, 1])))])
-                        u = np.clip(s_est / 18.0, 0.0, 1.0)
-                        ramp = u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
-                        t_left = _recompute_headings(base_ego[:, :2] + (2.8 * ramp)[:, None] * left_n)
-                        t_right = _recompute_headings(base_ego[:, :2] - (2.8 * ramp)[:, None] * left_n)
+                        t_left, t_right = lateral_offsets(base_ego)
                         ego_trajs = np.stack([base_ego, t_yield, t_left, t_right][:K], axis=0)
                 else:
                     ped_xy = (
@@ -286,6 +290,7 @@ def build_hcd_planner(
                         diffusion_steps=self.hcd_cfg.diffusion_steps,
                         warm_start_alpha=self.hcd_cfg.warm_start_alpha,
                         enable_homotopy_guidance=self.hcd_cfg.enable_homotopy,
+                        enable_hcdp=self.hcd_cfg.enable_hcdp,
                         seed=step_seed,
                         high_noise_scale=self.hcd_cfg.high_noise_scale,
                     )

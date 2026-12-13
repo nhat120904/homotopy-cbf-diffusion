@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+import shapely
 from shapely.geometry import Point
 from shapely.ops import nearest_points, unary_union
 
@@ -93,6 +94,8 @@ class DrivableAreaCache:
         self._map_name = map_name
         if polys:
             u = unary_union(polys)
+            if hasattr(shapely, "prepare"):
+                shapely.prepare(u)
             self._union_poly = u
             self._boundary = u.boundary
         else:
@@ -107,6 +110,17 @@ class DrivableAreaCache:
         if self._union_poly.contains(p):
             return float(p.distance(self._boundary))
         return -float(p.distance(self._union_poly))
+
+    def signed_distances(self, xy: np.ndarray) -> np.ndarray:
+        """Batched equivalent of signed_distance, including holes and boundary points."""
+        if self._union_poly is None:
+            return np.full(xy.shape[:-1], 5.0)
+        if not hasattr(shapely, "points"):
+            return np.array([self.signed_distance(*p) for p in xy.reshape(-1, 2)]).reshape(xy.shape[:-1])
+        points = shapely.points(xy)
+        inside = shapely.contains(self._union_poly, points)
+        distance = shapely.distance(points, self._boundary)
+        return np.where(inside, distance, -distance)
 
     def signed_distance_and_inward_normal(self, x: float, y: float) -> Tuple[float, np.ndarray]:
         """Return `(signed_dist, unit_normal_pointing_inward)` in global coordinates."""

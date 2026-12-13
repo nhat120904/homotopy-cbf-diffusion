@@ -187,6 +187,7 @@ class _HomotopyGuidedDiTWrapper(torch.nn.Module):
         lane_cl_ego: Optional[np.ndarray] = None,  # (M, 2) lane centerline for lateral-only HCDP
         t_off: float = 0.003,
         pos_only_weight: float = 0.85,
+        enable_hcdp: bool = True,
     ) -> None:
         super().__init__()
         self.dit = dit
@@ -206,11 +207,14 @@ class _HomotopyGuidedDiTWrapper(torch.nn.Module):
         self.lane_cl_ego = lane_cl_ego
         self.t_off = float(t_off)
         self.pos_only_weight = float(pos_only_weight)
+        self.enable_hcdp = enable_hcdp
         self.hcdp_triggered_count: int = 0
 
     def forward(self, x: torch.Tensor, t: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         out = self.dit(x, t, **kwargs)  # (K, P, (1+T)*4)
         t_scalar = float(t.reshape(-1)[0].item())
+        if t_scalar < self.t_off and not self.enable_hcdp:
+            return out
 
         K, P, D = out.shape
         T_plus_1 = D // 4
@@ -295,6 +299,7 @@ def sample_homotopy_parallel_diffusion(
     enable_homotopy_guidance: bool = True,
     seed: Optional[int] = None,
     high_noise_scale: Optional[float] = None,
+    enable_hcdp: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, int]:
     """Sample K joint `(ego, neighbors)` trajectories in ONE batched frozen-decoder pass.
 
@@ -373,6 +378,7 @@ def sample_homotopy_parallel_diffusion(
             bypass_mask=bypass_mask,
             lane_cl_ego=corridors[0].centerline_ego if corridors else None,
             t_off=t_off,
+            enable_hcdp=enable_hcdp,
         )
         wrapped_dit: torch.nn.Module = hcdp_wrapper
     else:

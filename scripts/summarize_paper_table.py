@@ -23,6 +23,7 @@ DEFAULT_PLANNER_ORDER = [
     "dp_high_noise_cbf",
     "hcd_no_homotopy",
     "hcd_no_cbf",
+    "hcd_no_hcdp",
     "hcd_full",
     "idm",
 ]

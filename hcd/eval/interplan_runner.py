@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures as cf
 import multiprocessing as mp
 import os
+import random
 import time
 import warnings
 from collections import defaultdict
@@ -146,6 +147,7 @@ def build_planner_by_name(name: str, ckpt_dir: Path, device: str = "cpu") -> Any
         "dp_single_cbf",
         "hcd_no_cbf",
         "hcd_no_homotopy",
+        "hcd_no_hcdp",
         "hcd_full",
         "dp_high_noise_cbf",
         "dp_pdm_offset_cbf",
@@ -165,10 +167,14 @@ def _init_worker(
     metrics_dir_s: str,
     scenario_filter: str,
     device: str,
+    simulation_seed: Optional[int] = None,
 ) -> None:
     import torch
 
     torch.set_num_threads(1)
+    _WORKER["simulation_seed"] = simulation_seed
+    if simulation_seed is not None:
+        _seed_simulation(simulation_seed)
     _WORKER["data_root"] = Path(data_root_s)
     _WORKER["maps_root"] = Path(maps_root_s)
     _WORKER["ckpt_dir"] = Path(ckpt_dir_s)
@@ -179,6 +185,15 @@ def _init_worker(
     _WORKER["scenarios"] = {}
     _WORKER["engines"] = {}
     _WORKER["planners"] = {}
+
+
+def _seed_simulation(seed: int) -> None:
+    """Reset simulator RNGs independently of the order jobs land on a worker."""
+    import torch
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
 
 
 def _eval_one_task(task: Tuple[str, str]) -> Dict[str, Any]:
@@ -223,6 +238,9 @@ def _eval_one_task(task: Tuple[str, str]) -> Dict[str, Any]:
             planner_name, ckpt_dir=_WORKER["ckpt_dir"], device=_WORKER["device"]
         )
     planner = _WORKER["planners"][planner_name]
+    seed = _WORKER["simulation_seed"]
+    if seed is not None:
+        _seed_simulation(seed)
 
     obs_map = {"c": "CAUTIOUS", "m": "MIXED", "a": "ASSERTIVE"}
     if "observation" in sc.modification:
@@ -275,6 +293,8 @@ def _eval_one_task(task: Tuple[str, str]) -> Dict[str, Any]:
         "score": total,
         "error": "",
         "wall_s": wall_s,
+        "simulation_seed": seed,
+        "ticks": len(sim.history.data),
         **scores,
     }
     if hasattr(planner, "summary_diagnostics"):
@@ -292,12 +312,19 @@ def run_interplan_benchmark(
     scenario_filter: str = "interplan10",
     workers: int = 3,
     device: str = "cpu",
+    scenario_names: Optional[List[str]] = None,
+    simulation_seed: Optional[int] = None,
 ) -> pd.DataFrame:
     """Run stratified official interPlan benchmark across planners with CSV resume."""
     from nuplan.common.utils.distributed_scenario_filter import DistributedMode, DistributedScenarioFilter
     from nuplan.planning.utils.multithreading.worker_sequential import Sequential
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    if simulation_seed is not None:
+        if not 0 <= simulation_seed < 2**32:
+            raise ValueError("simulation_seed must fit in an unsigned 32-bit integer")
+        os.environ["PYTHONHASHSEED"] = str(simulation_seed)
+        _seed_simulation(simulation_seed)
     cfg = compose_interplan_cfg(data_root, maps_root, output_dir / "main_tmp", scenario_filter=scenario_filter)
     sf = DistributedScenarioFilter(
         cfg=cfg,
@@ -309,6 +336,12 @@ def run_interplan_benchmark(
         distributed_mode=DistributedMode[cfg.distributed_mode],
     )
     all_scs = sf.get_scenarios()
+    if scenario_names is not None:
+        requested = set(scenario_names)
+        all_scs = [sc for sc in all_scs if sc.scenario_name in requested]
+        missing = requested.difference(sc.scenario_name for sc in all_scs)
+        if missing or not all_scs:
+            raise ValueError(f"Check requested scenarios for {scenario_filter}: {sorted(missing)}")
     by_type = defaultdict(list)
     for sc in all_scs:
         by_type[sc.scenario_type].append(sc)
@@ -316,7 +349,7 @@ def run_interplan_benchmark(
     selected = []
     print(f"[interPlan] Loaded {len(all_scs)} official {scenario_filter} scenarios across {len(by_type)} OOD types:", flush=True)
     for stype in sorted(by_type):
-        take = by_type[stype][:per_type]
+        take = by_type[stype] if scenario_names is not None else by_type[stype][:per_type]
         selected.extend(take)
         print(f"  - {stype:32s}: taking {len(take)} / {len(by_type[stype])}", flush=True)
 
@@ -324,7 +357,7 @@ def run_interplan_benchmark(
         os.environ[k] = "1"
 
     all_rows: List[Dict[str, Any]] = []
-    mp_ctx = mp.get_context("spawn") if device == "cuda" else None
+    mp_ctx = mp.get_context("spawn") if device == "cuda" or simulation_seed is not None else None
     with cf.ProcessPoolExecutor(
         max_workers=workers,
         mp_context=mp_ctx,
@@ -336,6 +369,7 @@ def run_interplan_benchmark(
             str(output_dir / "m_tmp"),
             scenario_filter,
             device,
+            simulation_seed,
         ),
     ) as pool:
         order = {s.scenario_name: idx for idx, s in enumerate(selected)}
@@ -346,12 +380,22 @@ def run_interplan_benchmark(
             done_names = set()
             if csv_p.exists():
                 df_p = pd.read_csv(csv_p)
-                if len(df_p) == len(selected):
+                if not {"scenario_name", "planner", "score"}.issubset(df_p.columns):
+                    raise ValueError(f"Missing required result columns in {csv_p}")
+                seeds = df_p.get("simulation_seed", pd.Series(np.nan, index=df_p.index))
+                if not (seeds.isna() if simulation_seed is None else seeds.eq(simulation_seed)).all():
+                    raise ValueError(f"Different simulation seed in {csv_p}. Choose a separate output directory.")
+                if "error" in df_p:
+                    df_p = df_p[df_p.error.isna()]
+                df_p = df_p[df_p.score.notna()]
+                if not df_p["planner"].eq(ptype).all() or not df_p["scenario_name"].isin(order).all():
+                    raise ValueError(f"{csv_p} contains a different run. Choose a separate output directory.")
+                if len(df_p) == len(selected) and df_p["scenario_name"].is_unique:
                     print(f"[{ptype}] RESUMED | overall={df_p['score'].mean():.2f}", flush=True)
                     all_rows.extend(df_p.to_dict(orient="records"))
                     continue
-                if "scenario_name" in df_p.columns and len(df_p) > 0:
-                    valid_df = df_p[df_p["scenario_name"].isin(order)].drop_duplicates(subset=["scenario_name"])
+                if len(df_p) > 0:
+                    valid_df = df_p.drop_duplicates(subset=["scenario_name"])
                     rows = valid_df.to_dict(orient="records")
                     done_names = {r["scenario_name"] for r in rows}
                     if done_names:
@@ -362,14 +406,17 @@ def run_interplan_benchmark(
             tasks = [(s.scenario_name, ptype) for s in pending]
             futs = [pool.submit(_eval_one_task, t) for t in tasks]
             for i, fut in enumerate(cf.as_completed(futs), 1):
-                rows.append(fut.result())
+                result = fut.result()
+                if result.get("error"):
+                    raise RuntimeError(f"{result['scenario_name']} / {ptype}: {result['error']}")
+                rows.append(result)
                 if i % 4 == 0 or i == len(tasks):
                     print(
                         f"  [{ptype:14s}] {len(rows):2d}/{len(selected)} ({time.perf_counter()-t0:.0f}s) "
                         f"running_score={np.mean([x['score'] for x in rows]):.2f}",
                         flush=True,
                     )
-                if i % 8 == 0 or i == len(tasks):
+                if i % 2 == 0 or i == len(tasks):
                     rows_sorted = sorted(rows, key=lambda r: order[r["scenario_name"]])
                     pd.DataFrame(rows_sorted).to_csv(tmp_csv_p, index=False)
                     os.replace(tmp_csv_p, csv_p)

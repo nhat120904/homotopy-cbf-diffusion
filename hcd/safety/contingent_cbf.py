@@ -408,7 +408,7 @@ def _evaluate_barriers(
       max_stat_viol, max_dyn_viol, max_dac_viol, min_clear, min_dyn_clear,
       active_lat_constraints: list of `(t_idx, unit_push_dir_ego_2d, deficit_m)`
     """
-    H = cfg.horizon_steps
+    H = min(len(traj_ego), cfg.horizon_steps)
     sub = traj_ego[:H]
     disks = _ego_disks_from_traj(sub)  # (H, 3, 2)
     max_stat_viol = 0.0
@@ -420,73 +420,39 @@ def _evaluate_barriers(
 
     c_inv, s_inv = float(np.cos(-ego_pose[2])), float(np.sin(-ego_pose[2]))
 
-    # 1. Static multi-disk obstacles
-    if obstacles.static_disks.shape[0] > 0:
-        s_xy = obstacles.static_disks[:, :2]  # (Ns, 2)
-        s_r = obstacles.static_disks[:, 2]  # (Ns,)
-        for t in check_indices:
-            for d_i in range(3):
-                diff = disks[t, d_i][None, :] - s_xy  # (Ns, 2)
-                dist = np.hypot(diff[:, 0], diff[:, 1])
-                h = dist - (EGO_DISK_RADIUS + s_r)
-                j_min = int(np.argmin(h))
-                h_min = float(h[j_min])
-                if h_min < min_clear:
-                    min_clear = h_min
-                if h_min < 0.0:
-                    max_stat_viol = max(max_stat_viol, -h_min)
-                if h_min < 0.25:
-                    nrm = max(float(dist[j_min]), 1e-4)
-                    push = diff[j_min] / nrm
-                    active_constraints.append((int(t), push, max(0.0, 0.12 - h_min)))
+    def disk_constraints(
+        scene: np.ndarray, indices: tuple, trigger: float, margin: float,
+        skip_lateral: Optional[np.ndarray] = None,
+    ) -> float:
+        # Time x body disk x obstacle. Preserve the per-disk closest obstacle
+        # and the original time-major order of active QP rows.
+        if not len(scene) or not len(check_indices):
+            return 10.0
+        objects = (scene[None] if scene.ndim == 2 else scene[:, check_indices].transpose(1, 0, 2))
+        delta = disks[check_indices][:, indices, None, :] - objects[:, None, :, :2]
+        dist = np.hypot(delta[..., 0], delta[..., 1])
+        clearance = dist - (EGO_DISK_RADIUS + objects[:, None, :, 2])
+        closest = clearance.argmin(axis=2)
+        h = np.take_along_axis(clearance, closest[..., None], axis=2)[..., 0]
+        active = h < trigger
+        if skip_lateral is not None:
+            active &= ~skip_lateral[closest]
+        for i, j in zip(*np.nonzero(active)):
+            k = closest[i, j]
+            push = delta[i, j, k] / max(float(dist[i, j, k]), 1e-4)
+            active_constraints.append((int(check_indices[i]), push, max(0.0, margin - float(h[i, j]))))
+        return float(h.min())
 
-    # 2. Dynamic contingent obstacles (CV rollout + diffusion coupled predictions)
-    if obstacles.dyn_cv_disks.shape[0] > 0:
-        active_dyn = ~obstacles.dyn_is_behind
-        if np.any(active_dyn):
-            d_sub = obstacles.dyn_cv_disks[active_dyn]  # (Na, H, 3)
-            d_is_ped = obstacles.dyn_is_ped[active_dyn]
-            for t in check_indices:
-                o_xy = d_sub[:, t, :2]
-                o_r = d_sub[:, t, 2]
-                for d_i in range(3):
-                    diff = disks[t, d_i][None, :] - o_xy
-                    dist = np.hypot(diff[:, 0], diff[:, 1])
-                    h = dist - (EGO_DISK_RADIUS + o_r)
-                    j_min = int(np.argmin(h))
-                    h_min = float(h[j_min])
-                    if h_min < min_clear:
-                        min_clear = h_min
-                    if h_min < min_dyn_clear:
-                        min_dyn_clear = h_min
-                    if h_min < 0.0:
-                        max_dyn_viol = max(max_dyn_viol, -h_min)
-                    # Do NOT laterally swerve around crossing pedestrians: reserve them for smooth braking CBF!
-                    if h_min < 0.25 and (not bool(d_is_ped[j_min])):
-                        nrm = max(float(dist[j_min]), 1e-4)
-                        push = diff[j_min] / nrm
-                        active_constraints.append((int(t), push, max(0.0, 0.12 - h_min)))
-
-    if diff_nbr_disks.shape[0] > 0:
-        for t in check_indices:
-            o_xy = diff_nbr_disks[:, t, :2]
-            o_r = diff_nbr_disks[:, t, 2]
-            for d_i in (0, 2):  # rear & front disk for speed
-                diff = disks[t, d_i][None, :] - o_xy
-                dist = np.hypot(diff[:, 0], diff[:, 1])
-                h = dist - (EGO_DISK_RADIUS + o_r)
-                j_min = int(np.argmin(h))
-                h_min = float(h[j_min])
-                if h_min < min_clear:
-                    min_clear = h_min
-                if h_min < min_dyn_clear:
-                    min_dyn_clear = h_min
-                if h_min < 0.0:
-                    max_dyn_viol = max(max_dyn_viol, -h_min)
-                if h_min < 0.20:
-                    nrm = max(float(dist[j_min]), 1e-4)
-                    push = diff[j_min] / nrm
-                    active_constraints.append((int(t), push, max(0.0, 0.10 - h_min)))
+    static_clear = disk_constraints(obstacles.static_disks, (0, 1, 2), 0.25, 0.12)
+    moving = ~obstacles.dyn_is_behind
+    cv_clear = disk_constraints(
+        obstacles.dyn_cv_disks[moving], (0, 1, 2), 0.25, 0.12, obstacles.dyn_is_ped[moving]
+    )
+    predicted_clear = disk_constraints(diff_nbr_disks, (0, 2), 0.20, 0.10)
+    min_dyn_clear = min(10.0, cv_clear, predicted_clear)
+    min_clear = min(10.0, static_clear, min_dyn_clear)
+    max_stat_viol = max(0.0, -static_clear)
+    max_dyn_viol = max(0.0, -min_dyn_clear)
 
     # 3. Curvature-Aware Discrete-Time Drivable-Area Polygon CBF (matches nuPlan DAC + LQR curve tracking error!)
     cs_all = sub[:, 2:4]
@@ -505,11 +471,15 @@ def _evaluate_barriers(
         a_lat_raw = np.abs(np.sum(acc * left_n_sub, axis=-1))
         a_lat = np.convolve(np.pad(a_lat_raw, 1, mode="edge"), [0.25, 0.5, 0.25], mode="valid")
 
+    lx, ly = EGO_CORNERS_LOCAL.T
+    cosine, sine = cs_all[check_indices].T[:, :, None]
+    px = sub[check_indices, 0, None] + lx * cosine - ly * sine
+    py = sub[check_indices, 1, None] + lx * sine + ly * cosine
+    corners = ego_to_global(np.stack((px, py), axis=-1), ego_pose)
+    road_distances = drivable_cache.signed_distances(corners)
     h_dac_prev: Optional[float] = None
     t_prev: Optional[int] = None
-    for t in check_indices:
-        cx_t, cy_t = float(sub[t, 0]), float(sub[t, 1])
-        ct, st = float(cs_all[t, 0]), float(cs_all[t, 1])
+    for i, t in enumerate(check_indices):
         turn_factor = min(1.0, float(a_lat[t]) / 0.35)
         m_road_t = cfg.dac_corner_margin_m + min(
             cfg.dac_lqr_margin_cap_m,
@@ -519,12 +489,8 @@ def _evaluate_barriers(
         dac_decay = (1.0 - cfg.dac_gamma) ** dt_steps
         h_dac_step = 10.0
         for c_i in range(4):
-            lx, ly = float(EGO_CORNERS_LOCAL[c_i, 0]), float(EGO_CORNERS_LOCAL[c_i, 1])
-            px_e = cx_t + lx * ct - ly * st
-            py_e = cy_t + lx * st + ly * ct
-            pg = ego_to_global(np.array([px_e, py_e], dtype=np.float64), ego_pose)
-            sd = drivable_cache.signed_distance(float(pg[0]), float(pg[1]))
-            h_dac = sd - m_road_t
+            pg = corners[i, c_i]
+            h_dac = float(road_distances[i, c_i]) - m_road_t
             if h_dac < h_dac_step:
                 h_dac_step = h_dac
             if h_dac < min_clear:
@@ -583,6 +549,13 @@ def _retime_trajectory_longitudinal(
         s_cur = min(s_cur + v_cur * cfg.dt, float(s_path[-1]))
         s_new[i] = s_cur
 
+    return resample_path(traj_ego, s_path[1:], s_new)
+
+
+def resample_path(traj_ego: np.ndarray, distances: np.ndarray, s_new: np.ndarray) -> np.ndarray:
+    """Follow the same polyline with new arrival times. Both clocks omit t=0."""
+    pts = np.vstack(([0.0, 0.0], traj_ego[:, :2]))
+    s_path = np.r_[0.0, distances]
     xs = np.interp(s_new, s_path, pts[:, 0])
     ys = np.interp(s_new, s_path, pts[:, 1])
     xy_new = np.stack([xs, ys], axis=-1)

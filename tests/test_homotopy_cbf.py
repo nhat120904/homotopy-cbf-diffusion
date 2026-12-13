@@ -218,6 +218,17 @@ def test_hcdp_wrapper_preserves_consistent_branches_and_anchors_flips():
     assert float(out_late[2, 0, 1:, 1].mean()) < 0.0
     assert wrapper.hcdp_triggered_count == 1
 
+    t_early = torch.full((K,), 0.4)
+    x_flat = x_in.reshape(K, P, -1)
+    on_early = wrapper(x_flat, t_early)
+    assert not torch.equal(on_early, dit.out_const)
+    wrapper.enable_hcdp = False
+    torch.testing.assert_close(wrapper(x_flat, t_early), on_early, rtol=0, atol=0)
+    torch.testing.assert_close(
+        wrapper(x_flat, torch.full((K,), 0.001)), dit.out_const, rtol=0, atol=0
+    )
+    assert wrapper.hcdp_triggered_count == 1
+
 
 def test_frenet_project_extrapolates_beyond_endpoints():
     """Distant obstacles past the polyline tip must keep true longitudinal s instead of clamping to tip."""

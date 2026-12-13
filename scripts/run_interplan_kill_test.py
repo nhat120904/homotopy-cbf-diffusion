@@ -18,7 +18,9 @@ def main() -> None:
     ap.add_argument("--planners", nargs="+", default=["idm", "dp_uncond", "dp_guided", "dp_best_of_6"])
     ap.add_argument("--scenario-filter", default="interplan10", help="interplan10 (80) or benchmark_scenarios (335)")
     ap.add_argument("--per-type", type=int, default=3, help="Scenarios per OOD category (10 for interplan10, 1000 for full 335)")
+    ap.add_argument("--scenario-names", nargs="+", help="Exact subset of the chosen filter, overriding --per-type")
     ap.add_argument("--workers", type=int, default=3)
+    ap.add_argument("--simulation-seed", type=int, help="Seed simulator RNGs on every rollout, leaving planner noise unchanged")
     ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     ap.add_argument("--output-dir", type=Path, default=Path("outputs/interplan_kill_test_24"))
     args = ap.parse_args()
@@ -30,8 +32,10 @@ def main() -> None:
         output_dir=args.output_dir,
         planners=args.planners,
         per_type=args.per_type,
+        scenario_names=args.scenario_names,
         scenario_filter=args.scenario_filter,
         workers=args.workers,
+        simulation_seed=args.simulation_seed,
         device=args.device,
     )
 

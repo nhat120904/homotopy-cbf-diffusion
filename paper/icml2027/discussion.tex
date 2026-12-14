@@ -1,0 +1,13 @@
+\section{Discussion and Conclusion}
+The distinction between a path and its timing provides a way to impose spatial structure on a frozen generative planner. At a fixed station, a bypass reference constrains the side of an obstacle while leaving the denoiser free to adjust arrival time. Our replay study shows how this distinction affects the final set of candidates. The closed-loop comparisons show that the value of these alternatives depends on the driving task.
+
+In particular, Offset attains 98.1\% time-to-collision compliance in interPlan traffic scenarios, compared with 95.3\% for \ours{}, at lower mean route progress (51.7\% versus 53.6\%). A deterministic braking profile may be useful when the main decision concerns the timing of a lane change. Isolating that effect requires controlling the neighbor forecasts, which also differ across the two systems.
+
+\paragraph{Limitations.}
+The local passing-side check covers a subset of spatial interactions. It does not encode the order in which moving agents enter a shared region. Extending the representation to such interactions would require accounting for uncertainty in the other agents' arrival times. Generalization across road networks and traffic models remains an open question.
+
+\section*{Impact Statement}
+A planner that can propose a bypass may also initiate a maneuver that exposes another road user to risk. The soft filter evaluates a limited horizon and relies on imperfect forecasts. The simulated failures reported here include collisions and departures from the drivable area. Deployment would require independent evaluation of perception errors, braking limits, tracking error, and behavior around vulnerable road users.
+
+\section*{AI Disclosure Statement}
+OpenAI Codex assisted with literature search, implementation review, drafting, analysis scripts, and figure preparation. The analysis used recorded simulator outputs. Scripts checked scenario identifiers and recomputed aggregate and paired scores from the recorded rows. Instrumented replays supplied the trajectory figures. Method descriptions were checked against the corresponding planner code and bibliographic metadata against publication records. The assistant also helped formulate alternative explanations and follow-up experiments. The reported planner uses a frozen diffusion model. No language model chose actions, labeled scenarios, or assigned simulation scores.

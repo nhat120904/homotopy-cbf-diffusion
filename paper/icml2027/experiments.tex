@@ -1,0 +1,105 @@
+\section{Experiments}
+\label{sec:experiments}
+
+We examine three questions. How much do maneuver alternatives improve on a single filtered prediction? Does their relative value persist across traffic conditions? At which stage of sampling do the alternatives become geometrically distinct?
+
+\subsection{Experimental setup}
+% Scope: distinguish the benchmark, local subset and development data.
+We evaluate the frozen planners in closed loop. Each method observes the state induced by its own earlier actions. We match scenarios by identifier and retain zero scores. We report the mean of the per-scenario scores on a 0--100 scale. Our comparisons characterize this configuration and the observed scenarios.
+
+\paragraph{Interactive generalization.}
+interPlan modifies nuPlan scenes to introduce obstructions, pedestrians, and lane changes under different traffic densities \citep{interplan}. We use the 308 scenarios available locally from the 335-scenario configuration. The missing 27 are traffic variants of one source token. The three density categories account for 258 scenarios. We call the other five categories the non-density subset ($n=50$). We also report an equal-weight mean over the eight categories, Macro-8, to measure sensitivity to their frequencies.
+
+\paragraph{Reactive driving.}
+We also evaluate 272 scenarios from nuPlan Test14-hard, with reactive background traffic \citep{nuplan,pdm}. The two benchmarks use different scoring rules. interPlan includes task-specific requirements such as passing a stopped vehicle. We interpret score differences within each benchmark. We pair all five systems on every reported scenario.
+
+\begin{table*}[t]
+\caption{Closed-loop interPlan scores on the same 308 scenarios. The first five categories contain ten scenarios each. Low, medium, and high traffic contain 93, 93, and 72. All gives each scenario equal weight. Macro gives each category equal weight. Higher is better. Bold marks the best observed mean in each column.}
+\label{tab:ip}
+\centering
+\small
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrrrr@{}}
+\toprule
+&\multicolumn{5}{c}{Non-density scenarios}&\multicolumn{3}{c}{Traffic density}&\multicolumn{2}{c}{Aggregate}\\
+\cmidrule(lr){2-6}\cmidrule(lr){7-9}\cmidrule(l){10-11}
+Planner & Work zone & Crash & Ped. & Nudge & Pass & Low & Medium & High & All & Macro\\
+\midrule
+Frozen DP & 9.09 & 0.00 & 25.73 & 60.40 & 24.60 & 63.84 & 59.23 & 44.08 & 51.35 & 35.87\\
+Single + filter & 18.29 & 0.00 & 64.36 & 67.76 & 23.76 & 67.36 & 64.07 & 51.02 & 57.26 & 44.58\\
+Offset + filter & 60.39 & \textbf{15.48} & 49.51 & 68.46 & 24.51 & \textbf{76.71} & \textbf{67.62} & \textbf{70.76} & \textbf{67.21} & 54.18\\
+Direct + filter & \textbf{78.35} & 0.00 & 74.67 & 58.97 & 33.01 & 75.96 & 63.72 & 62.56 & 64.76 & 55.90\\
+\ours{} & 67.47 & 0.00 & \textbf{76.57} & \textbf{70.37} & \textbf{38.87} & 70.52 & 66.40 & 59.69 & 63.52 & \textbf{56.24}\\
+\bottomrule
+\end{tabular*}
+\end{table*}
+
+\paragraph{Baselines.}
+% Design: candidate construction is the main comparison.
+\textbf{Frozen DP} runs the pretrained planner without external guidance. \textbf{Single} filters one nominal prediction. \textbf{Offset} creates a braking alternative and two smooth lateral shifts from that prediction. This PDM-inspired control uses the local filter and selector. \textbf{Direct} retains the nominal plan and uses the three map references themselves as alternatives. \textbf{\ours{}} jointly denoises four branches and applies the consistency corrections of Section~\ref{sec:correction}.
+
+The three multi-branch planners share the same filter parameters and selection rule. Their forecast inputs differ. Offset and Direct repeat one neighbor forecast across branches, which makes $u_{ji}$ zero. \ours{} supplies branch-specific forecasts and the corresponding dispersion margin. The comparison therefore measures the combined effect of proposal construction and forecast handling. We isolate the local effect of the final correction by comparing the same sample immediately before and after the update.
+
+\subsection{Generalization to interactive scenarios}
+% Evidence: explicit within-benchmark decomposition.
+\ours{} gains 12.17 points over Frozen DP and 6.26 over Single (Table~\ref{tab:ip}). Direct and Offset also improve substantially on Single. Offset obtains the highest mean in each traffic category. The largest gap between Offset and \ours{} occurs in high-density traffic, where the two score 70.76 and 59.69.
+
+The ranking depends on which scenarios receive weight. Relative to Offset, \ours{} gains 6.98 points on the 50 non-density scenarios and loses 5.75 on the 258 traffic scenarios. Weighting by scenario count gives a 3.69-point deficit. Giving each category equal weight yields a 2.06-point advantage. The latter comparison includes only ten examples per non-density category. The zero mean in accident scenes also shows that the proposed references leave an entire task family unresolved.
+
+\begin{table}[t]
+\caption{Reactive Test14-hard, 272 paired scenarios. NC and DA count scenarios with an at-fault collision score below one and a drivable-area violation, respectively. Progress and comfort are mean component scores in percent.}
+\label{tab:nu}
+\centering\small
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+Planner & Score$\uparrow$ & NC$\downarrow$ & DA$\downarrow$ & Prog.$\uparrow$ & Comf.$\uparrow$\\
+\midrule
+Frozen DP & 68.47 & 41 & 13 & 76.7 & \textbf{85.3}\\
+Single & 72.98 & 12 & 11 & 73.7 & 81.2\\
+Offset & 72.42 & \textbf{9} & \textbf{10} & 72.2 & 80.1\\
+Direct & 70.66 & 25 & 12 & \textbf{77.7} & 74.6\\
+\ours{} & \textbf{74.79} & 14 & 12 & 75.1 & 82.0\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\subsection{Reactive closed-loop planning on nuPlan}
+\ours{} attains the highest mean among the five systems on Test14-hard (Table~\ref{tab:nu}). It gains 4.13 points over Direct and 2.37 over Offset. The score advantage over Offset accompanies higher mean progress and comfort, alongside five more scenarios with a reduced collision score. On interPlan, the corresponding collision counts are 19 for \ours{} and 8 for Offset, compared with 52 for Frozen DP. The composite score and collision incidence thus support different choices between the two multi-branch planners.
+
+The paired advantage over Offset on Test14-hard is $2.37$ points (95\% log bootstrap interval $[0.30,4.56]$). On interPlan the difference is $-3.69$ points $[-8.47,-0.50]$. We treat the interPlan interval as descriptive. The direction of both differences is largely determined by cases in which exactly one of the two systems obtains a positive score (Appendix~\ref{app:paired}).
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=.98\textwidth]{figures/rollouts.pdf}
+\caption{Two interPlan passages in separate closed-loop replays. The paths trace the rear axle in the initial ego frame over the first 55 m of forward distance. Squares mark the last observed positions of vehicles that stop within the window. Muted red regions show the union of static obstacle disks recorded by \ours{}. The axes use different scales.}
+\label{fig:cases}
+\end{figure*}
+
+\paragraph{Two ways to miss a passage.}
+In the overtake in Figure~\ref{fig:cases}, Offset fails the progress and stopped-vehicle requirements. In the nudge, \ours{} passes the progress requirement but fails the stopped-vehicle requirement. Both planners receive full collision and drivable-area credit in both cases. A zero score can therefore reflect a missed maneuver even when the planner avoids contact.
+
+\subsection{Maneuver diversity during denoising}
+% Mechanism example: measured at a common state, deliberately local in scope.
+The construction replay in Figures~\ref{fig:teaser_measured} and~\ref{fig:denoising_measured} lets us inspect the same observation before control changes the traffic state. We reuse the scene encoding and Gaussian draws for a four-sample control with warm start and guidance disabled. Four seconds into the predicted future, its lateral endpoints span $0.019$ m. With guidance, the left and right clean estimates at the penultimate evaluation are $1.61$ and $-1.39$ m. The final decoder call places them at $0.29$ and $0.13$ m before correction. The correction moves them to $3.24$ and $-3.35$ m.
+
+The two ways of matching the reference make different predictions even in the first second (Figure~\ref{fig:denoising_measured}b). At one second, the right bypass prediction has reached station $9.26$ m, while the reference has reached $6.79$ m. The time-matched target is $-1.91$ m. Evaluating the same reference at the predicted station gives $-2.94$ m. This difference of more than a meter arises solely from how we index the reference.
+
+This example illustrates both the benefit and the limit of preserving a passing side. The correction makes a rightward passage available, while the left trajectory still encounters static obstacles. A wider set of candidates can contain unsafe choices. We therefore examine the interaction between denoising and filtering over a sequence of planning decisions.
+
+\begin{table}[t]
+\centering
+\caption{Mean lateral spread at four seconds (m). Each row averages 16 matched observations from one construction scene. Raw is the final output of the decoder along the guided sampling history, immediately before correction.}
+\label{tab:stages}
+\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+Scene & Unguided & Raw & Corrected & Filtered\\
+\midrule
+A & 0.04 & 0.82 & 2.83 & 1.65\\
+B & 0.09 & 0.62 & 1.25 & 1.54\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+Across two construction scenes, we sample every fifth planning tick for the first eight seconds (Table~\ref{tab:stages}). In all 32 observations, corrected proposals have greater lateral spread than independent samples. The filter has different effects in the two scenes. In scene A it reduces mean spread by 1.18 m, whereas in scene B it increases spread by 0.29 m. The distinction is important because a filter acts on each branch separately, so it can change the relative positions of proposals even when it improves individual clearances. These observations are temporally correlated examples from two scenes.

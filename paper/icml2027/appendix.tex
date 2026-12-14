@@ -1,0 +1,128 @@
+\section{Implementation and Evaluation Details}
+\label{app:implementation}
+
+\subsection{Reference guidance and local consistency}
+The frozen backbone consumes two seconds of past observations. All four branches share the scene features. At planning tick $m$ the sampler initializes a generator with seed $42+1009m$ and draws Gaussian noise with standard deviation $0.5$. Only guided ego channels receive the reference warm start. We use a second-order multistep solver with log-SNR spacing and a final denoise-to-zero call. Batching preserves the number of solver steps while increasing the batch size. It does not imply that four samples cost as little as one.
+
+The default yield strength is $1.4$. A neighboring lane normally receives strength $1.8$, rising to $3.2$ for a route-restoring change or $4.5$ for a blocked lane when the route-restoring rule does not apply. A valid offset bypass around a blockage receives $5.5$. The final passing-side test inspects the first four seconds. For a static disk of padded radius $r$, the test considers references with lateral separation greater than $r+0.75$ m and at most $6$ m, within the forward region of interest. A sign reversal or a candidate separation below $0.65(r+0.75)$ triggers a failed check. The pedestrian test compares maximum forward coordinates over 4.5 seconds against current pedestrian positions.
+
+For a guided branch outside the eligible bypass set that fails a check, let $x$ be the incoming normalized ego sample, $\hat x$ the clean prediction, and $r$ the reference. We return $(1-w)\hat x+w(0.65x+0.35r)$ on positions, with $w=\lambda/(\lambda+2.5)$, and use $0.7w$ on heading channels. An eligible bypass instead uses Equation~\ref{eq:projection}. To obtain $d^\star$, we apply a cumulative maximum to the reference stations before interpolation. The reconstruction uses local centerline tangents and extends the end segments when necessary.
+
+\subsection{Filtering and deterministic controls}
+The barrier filter checks every 0.1 s in the first two seconds and every 0.2 s thereafter through its four-second window. The lateral optimization uses eight spline coefficients, effort and smoothness weights of 1 and 3.5, a penalty of 1,800 and up to four linearizations. It retains a candidate when the sum of static and dynamic violation plus $1.5$ times road violation decreases sufficiently. For residual obstacle violations it searches braking profiles with decelerations from $0.8$ to $5.5$ m/s$^2$. The ranking prioritizes obstacle violation, road violation, and then deceleration in lexicographic order.
+
+The Offset control resamples the nominal path by cumulative arc length. The yield alternative starts at the measured speed and decelerates at $2$ m/s$^2$ for three seconds, subject to a zero speed floor, before recovering toward the original profile. The lateral alternatives shift along the predicted normal by $\pm 2.8(10u^3-15u^4+6u^5)$ m, where $u$ is the traveled distance divided by 18 m and clipped to $[0,1]$. We recompute headings from the shifted positions. Direct uses the unmodified references for the three auxiliary branches. Both controls keep one frozen nominal prediction.
+
+\subsection{Paired estimators and replay design}
+For benchmark logs $\ell=1,\ldots,L$, let $n_\ell$ be the scenario count and $D_\ell$ the sum of paired score differences within a log. Each bootstrap draw samples $L$ log indices with replacement and computes $\sum_{\ell\in B}D_\ell/\sum_{\ell\in B} n_\ell$, retaining repeated indices. We report the 2.5th and 97.5th percentiles with generator seed 1. We group file segments from the same driving recording by removing their start and end frame suffixes. The intervals capture changes in the sampled mix of logs conditional on the recorded planner runs.
+
+Figures~\ref{fig:teaser_measured} and~\ref{fig:denoising_measured} use planning tick 5, counting from zero, of scenario \texttt{5016a2a4ad1350d6-s0}. We run an extra unguided batch on the same observation for visualization. Only the original guided planner controls the rollout. Endpoint spread is $\max_k y_{k,40}-\min_k y_{k,40}$ in the local ego frame with one-based indexing of future poses. The raw decoder traces inside the guided solver and the independent unguided trajectories answer different questions. The former measure the effect of individual updates along the guided sampling history. The latter show what an unguided rollout of the sampler produces at the same planning state.
+
+The two replay windows in Table~\ref{tab:stages} start at tick zero of \texttt{5016a2a4ad1350d6-s0} and \texttt{2d62c3139aa95007-s6}, respectively. We keep all observations at ticks $0,5,\ldots,75$, including those at which no correction is triggered. Figure~\ref{fig:cases} uses separate replays of \texttt{2d62c3139aa95007-s12} and \texttt{948201ecfe2c560a-s0}, selected to illustrate opposite outcomes. The passage decisions agree with the original runs. The overtake score for \ours{} changed from 61.76 to 85.57 on replay. All aggregate comparisons use the original scores.
+
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=.54\linewidth]{figures/teaser.pdf}
+\caption{Recorded proposals from the construction replay. Spread is the range of lateral endpoints four seconds into the predicted future. Red disks denote static obstacles.}
+\label{fig:teaser_measured}
+\end{figure}
+\begin{figure}[ht]
+\centering
+\includegraphics[width=.9\linewidth]{figures/denoising.pdf}
+\caption{Recorded denoising trace from the same observation. (a) Raw and guided lateral endpoints. Evaluation 11 applies the final correction; S denotes the barrier filter. (b) Time-matched and progress-matched targets for the right bypass.}
+\label{fig:denoising_measured}
+\end{figure}
+
+\clearpage
+\section{Paired comparisons}
+\label{app:paired}
+\begin{table}[ht]
+\caption{Paired system comparisons. Entries give the mean score difference (\ours{} minus control) and percentile intervals from 20,000 paired log bootstrap draws. Positive values favor \ours{}. The intervals describe sensitivity to resampling source logs.}
+\label{tab:paired}
+\centering\small
+\begin{tabular*}{.96\textwidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{interPlan (308 scenarios)} & \multicolumn{2}{c}{Test14-hard R (272 scenarios, 83 logs)}\\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+Control & Difference & 95\% interval & Difference & 95\% interval\\
+\midrule
+Frozen DP & $+12.17$ & $[2.67,33.36]$ & $+6.32$ & $[3.43,9.38]$\\
+Single & $+6.26$ & $[3.30,13.49]$ & $+1.81$ & $[-0.15,3.87]$\\
+Offset & $-3.69$ & $[-8.47,-0.50]$ & $+2.37$ & $[0.30,4.56]$\\
+Direct & $-1.23$ & $[-7.45,2.43]$ & $+4.13$ & $[1.56,6.96]$\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\paragraph{Dependence between scenarios.}
+We resample source logs with replacement and keep each log's paired outcomes together (Table~\ref{tab:paired}). The interval against Direct on interPlan spans zero, as does the interval against Single on Test14-hard. To assess overlap between the benchmarks, we remove the 23 Test14-hard scenarios sharing source logs with interPlan. On the remaining 249 scenarios, \ours{} scores 74.03 and Offset scores 71.50. This post hoc check preserves the direction of the reactive result.
+
+\subsection{Paired zero-score outcomes}
+% Analysis: exact arithmetic decomposition, no causal attribution.
+A zero score can erase a large difference in progress or comfort. We partition paired scenarios by whether each planner earns a positive score. Let $D_i$ and $O_i$ be the scores of \ours{} and Offset. Each group $G$ contributes $\sum_{i\in G}(D_i-O_i)/N$ to the overall difference, with $N$ the size of the full benchmark.
+
+\begin{table}[ht]
+\caption{Where the score difference arises. Each row reports a scenario count and its contribution in points to the mean gap. Both-zero pairs contribute zero by definition.}
+\label{tab:zero}
+\centering\small
+\begin{tabular*}{.72\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+&\multicolumn{2}{c}{interPlan}&\multicolumn{2}{c}{Test14-hard R}\\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+Positive score & $n$ & Points & $n$ & Points\\
+\midrule
+Only \ours{} &12& $+2.77$ &11& $+3.08$\\
+Only Offset &23& $-6.02$ &4& $-1.18$\\
+Both &243& $-0.44$ &220& $+0.47$\\
+Neither &30& $0.00$ &37& $0.00$\\
+\midrule
+All pairs &308& $-3.69$ &272& $+2.37$\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+Only 35 interPlan pairs and 15 Test14-hard pairs have exactly one positive score. Together they account for $-3.25$ and $+1.90$ points of the respective gaps (Table~\ref{tab:zero}). On pairs where both planners score positively, the contributions are smaller than half a point in either benchmark. This decomposition identifies where the ranking changes. Pinpointing the decision responsible requires following the candidates through filtering and execution.
+
+\clearpage
+\section{Additional Comparisons}
+\label{app:context}
+\begin{table}[ht]
+\centering
+\caption{Published context and local evaluations on the balanced interPlan and reactive Test14-hard protocols. The first block is transcribed from Table 2 of \citet{sah}. We use their reported precision. The second block uses the balanced interPlan split of 80 scenarios and the 272 reactive scenarios. Differences across blocks may reflect checkpoint, simulator, and evaluation choices.}
+\label{tab:context}
+\begin{tabular*}{.88\linewidth}{@{\extracolsep{\fill}}llrr@{}}
+\toprule
+Source & Planner & interPlan $\uparrow$ & Test14-hard R $\uparrow$\\
+\midrule
+Reported & PDM-Closed & 42 & 75\\
+& Diffusion Planner & 24 & 69\\
+& Diffusion-ES & 57 & 77\\
+& SAH-Drive & 64 & 83\\
+\midrule
+Local & Frozen DP & 24.71 & 68.47\\
+& \ours{} & 54.25 & 74.79\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\begin{table}[ht]
+\centering
+\caption{Diagnostics over the evaluated multi-branch planners. Each entry averages within scenario over planning ticks, then across scenarios with equal weight. Spread is measured before filtering. Gate is the fraction of ticks with selection enabled. Adjusted and Braked refer to the selected branch. A braking alternative already supplied by the generator does not count as braking by the filter.}
+\label{tab:diag}
+\begin{tabular*}{.93\linewidth}{@{\extracolsep{\fill}}llrrrr@{}}
+\toprule
+Set & Planner & Spread (m) & Gate (\%) & Adjusted (\%) & Braked (\%)\\
+\midrule
+interPlan (308) & Offset & 4.70 & 33.2 & 7.8 & 3.6\\
+& Direct & 4.94 & 32.0 & 7.8 & 3.1\\
+& \ours{} & 1.61 & 35.2 & 10.7 & 4.3\\
+\midrule
+Test14-hard R & Offset & 4.29 & 21.6 & 6.4 & 2.8\\
+& Direct & 6.22 & 22.9 & 9.0 & 4.1\\
+& \ours{} & 2.05 & 23.4 & 9.0 & 4.2\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+Table~\ref{tab:context} places the local results alongside published systems. The balanced split weights each category equally by construction. Its traffic scenarios differ from those used to compute Macro-8 in Table~\ref{tab:ip}. Table~\ref{tab:diag} shows why raw spread alone is an incomplete proxy for useful diversity. Direct produces the widest mean spread on both benchmarks, yet it trails Offset on interPlan and \ours{} on reactive Test14-hard. The diagnostics describe how often the gate and filter act. They cannot identify which component caused a particular score change.

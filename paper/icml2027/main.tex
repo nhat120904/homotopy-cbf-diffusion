@@ -1,0 +1,1084 @@
+\documentclass{article}
+\usepackage{microtype,graphicx,booktabs,amsmath,amssymb}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta}
+\usepackage{hyperref}
+\usepackage{icml2027}
+\definecolor{ink}{HTML}{213D56}
+\definecolor{slate}{HTML}{688193}
+\definecolor{ice}{HTML}{EDF3F6}
+\definecolor{sea}{HTML}{008376}
+\definecolor{indigo}{HTML}{495BB6}
+\definecolor{amber}{HTML}{C57609}
+\definecolor{brick}{HTML}{A44840}
+\newcommand{\ours}{HCD}
+\icmltitlerunning{Homotopy-Guided Diffusion with Contingent Barrier Shielding}
+\begin{document}
+\twocolumn[
+\icmltitle{Homotopy-Guided Diffusion Planning with Contingent Barrier Shielding for Robust Autonomous Driving}
+\begin{icmlauthorlist}
+\icmlauthor{Anonymous Author}{anon}
+\end{icmlauthorlist}
+\icmlaffiliation{anon}{Anonymous Institution}
+\icmlcorrespondingauthor{Anonymous Author}{anonymous@example.org}
+\icmlkeywords{Autonomous driving, diffusion models, motion planning, test-time guidance}
+\vskip 0.3in
+]
+\printAffiliationsAndNotice{}
+
+\begin{abstract}
+Diffusion models have emerged as a promising approach to motion planning for autonomous driving due to their ability to model multimodal driving behaviors. However, stochastic sampling often fails to explore distinct maneuver alternatives in long-tail scenarios, limiting robustness under distribution shift. To address this limitation, we propose \textbf{Homotopy-guided CBF Diffusion (HCD)}, a training-free homotopy-guided diffusion framework that explicitly structures trajectory generation around distinct maneuver corridors. By guiding parallel denoising within these corridors, HCD promotes behavioral diversity while leveraging the learned multi-agent motion prior of a frozen planner. Furthermore, contingent barrier shielding refines candidate trajectories under interaction uncertainty. Closed-loop experiments on interPlan and nuPlan demonstrate substantial improvements in long-tail planning performance while maintaining near-baseline performance in nominal scenarios. Extensive ablations highlight the importance of structured behavioral exploration over stochastic diversity and the benefits of diffusion conditioning for trajectory comfort.
+\end{abstract}
+
+\section{Introduction}
+
+Robust motion planning is a fundamental challenge in autonomous driving, where vehicles must navigate diverse traffic environments while balancing safety, efficiency, and interaction with surrounding agents. Recent advances in learning-based planning have demonstrated promising performance in closed-loop driving benchmarks \citep{nuplan,sah}. Among these approaches, diffusion models have emerged as a powerful paradigm for motion planning, offering expressive modeling of multimodal driving behaviors and flexible inference-time guidance \citep{dp,flow}. Despite these advances, their ability to generalize to rare and challenging driving scenarios remains an open problem \citep{interplan}.
+
+A key challenge in long-tail driving scenarios is not merely generating collision-free trajectories, but discovering the appropriate behavioral alternatives. Consider an autonomous vehicle approaching a blocked lane, as illustrated in Fig.~\ref{fig:teaser}. While a diffusion planner can generate multiple trajectory samples, these samples may concentrate around the same maneuver, failing to explore a viable alternative such as bypassing the obstacle. Increasing sampling stochasticity does not necessarily resolve this limitation, as geometrically distinct trajectories may still represent the same underlying behavior. Similarly, safety-oriented guidance can mitigate local constraint violations without necessarily discovering alternative maneuvers \citep{pc,smd}. This raises a fundamental question: \textbf{Can we systematically improve behavioral exploration in pretrained diffusion planners without retraining their underlying generative models?}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=.72\textwidth]{figures/hcd_maneuver_schematic.png}
+\caption{A schematic blocked-lane scenario. Several samples can represent the same decision to remain behind the obstruction, while passing requires a distinct maneuver. The illustration is not a recorded rollout.}
+\label{fig:teaser}
+\end{figure*}
+
+Classical motion planning provides a geometric perspective on this problem through homotopy classes, which distinguish trajectories according to how they navigate around obstacles \citep{bhattacharya_rss2011,tmpc}. By exploring topologically distinct alternatives, homotopy-based planners can mitigate local minima and improve navigation in nonconvex environments. Recent learning-based approaches have also demonstrated the benefits of incorporating topological structure into multi-agent trajectory generation \citep{betop,syamil_homotopy}. These developments motivate us to investigate how explicit maneuver-level structure can be introduced into a frozen diffusion planner while retaining its learned motion and interaction priors.
+
+To this end, we propose \textbf{HCD}, a training-free framework that integrates homotopy-guided diffusion with contingent barrier shielding for robust autonomous driving. As illustrated in Fig.~\ref{fig:pipeline}, HCD constructs structured maneuver corridors from the road topology and guides parallel diffusion branches toward distinct behavioral alternatives. A noise-dependent guidance mechanism encourages behavioral separation during early denoising, while a passing-side consistency mechanism mitigates reversion toward undesirable maneuvers during later stages. This design allows the frozen diffusion model to refine structured maneuver references rather than relying exclusively on stochastic exploration.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=.98\textwidth]{figures/hcd_pipeline_current.png}
+\caption{Overview of HCD. Maneuver references guide parallel samples from a frozen diffusion planner. The shield evaluates each candidate using its associated neighbor forecast. The selector favors the filtered nominal plan unless an event calls for comparing alternatives. The output is a selected trajectory, not a certified safe trajectory.}
+\label{fig:pipeline}
+\end{figure*}
+
+However, behavioral diversity alone is insufficient for safe navigation in interactive traffic. Different ego maneuvers may induce different interactions with surrounding agents, making safety assessment inherently dependent on the candidate behavior. We therefore introduce contingent barrier shielding, which evaluates and refines each candidate using its associated multi-agent predictions while accounting for prediction uncertainty, static obstacles, and drivable-area constraints. An event-triggered selection mechanism further prioritizes the nominal learned policy when intervention is unnecessary, mitigating performance degradation in routine driving scenarios.
+
+We evaluate HCD through closed-loop experiments on interPlan \citep{interplan} and nuPlan \citep{nuplan}. Our results show that HCD improves the long-tail planning score from 24.71 to 50.46 without additional model training, while maintaining near-baseline performance in nominal driving scenarios (92.46 versus 92.54). Controlled ablations suggest that structured behavioral exploration, rather than increased sampling stochasticity, accounts for the primary performance gains, while diffusion conditioning improves trajectory comfort compared with direct geometric proposals.
+
+Our main contributions are summarized as follows:
+
+\begin{list}{\labelitemi}{%
+  \setlength{\leftmargin}{1.2em}%
+  \setlength{\labelsep}{.45em}%
+  \setlength{\topsep}{4pt}%
+  \setlength{\partopsep}{0pt}%
+  \setlength{\itemsep}{3pt}%
+  \setlength{\parsep}{0pt}}
+\item We empirically investigate the distinction between stochastic trajectory diversity and behavioral diversity in frozen diffusion planners, identifying insufficient behavioral exploration as a practical limitation in long-tail driving scenarios.
+\item We propose a training-free homotopy-guided diffusion framework that enables structured maneuver exploration through parallel reference-guided denoising and passing-side consistency preservation.
+\item We introduce contingent barrier shielding and event-triggered trajectory selection to account for maneuver-dependent interaction uncertainty while retaining nominal driving behavior.
+\item We demonstrate the effectiveness of HCD through closed-loop evaluations and controlled ablations, highlighting the respective contributions of structured exploration, diffusion conditioning, and safety refinement.
+\end{list}
+
+\section{Related Work}
+
+\subsection{Motion Planning under Distribution Shift}
+
+Motion planning for autonomous driving has traditionally relied on predefined driving rules, search-based methods, and numerical optimization. Rule-based planners, such as the Intelligent Driver Model (IDM) \citep{treiber2000}, generate interpretable driving behaviors through explicit interactions between the ego vehicle and surrounding traffic. PDM-Closed \citep{pdm} extends this paradigm by generating and evaluating multiple trajectory proposals through short-horizon simulation, demonstrating competitive performance on the nuPlan benchmark. However, the effectiveness of these methods depends on the coverage of their predefined behavioral strategies, making adaptation to complex and unexpected scenarios challenging.
+
+Learning-based planners offer an alternative by acquiring driving behaviors from large-scale expert demonstrations. Despite considerable progress, their performance remains sensitive to distribution shifts between training and deployment environments. \citet{interplan} introduce interPlan to systematically evaluate planning generalization in realistic long-tail scenarios, revealing substantial performance degradation across both rule-based and learning-based approaches. Hybrid methods attempt to combine their complementary strengths. In particular, SAH-Drive \citep{sah} integrates rule-based planning with a learned diffusion proposal generator through scenario-aware switching, while RAD-LAD \citep{radlad} combines rule-based reasoning with language-grounded planning.
+
+Rather than training a new planning policy or introducing a separate learned planner, our work investigates whether the behavioral capabilities of an existing pretrained planner can be extended at inference time through explicit maneuver structure. This setting is particularly relevant when retraining is expensive or additional demonstrations of rare driving scenarios are unavailable.
+
+\subsection{Diffusion-Based Planning and Inference-Time Guidance}
+
+Diffusion models provide a flexible formulation for decision-making by representing complex trajectory distributions through iterative denoising. Diffuser \citep{diffuser} casts trajectory planning as conditional generation, enabling test-time adaptation through reward guidance and trajectory inpainting. This formulation has subsequently been extended to autonomous driving, where multimodal trajectory generation is particularly important due to the diversity of admissible driving behaviors.
+
+Diffusion-ES \citep{diffusiones} combines diffusion-based trajectory generation with evolutionary optimization, allowing pretrained generative priors to be adapted to non-differentiable planning objectives. Diffusion-Planner \citep{dp} introduces a transformer-based diffusion architecture that jointly models ego trajectories and surrounding-agent futures, enabling flexible behavior adaptation through classifier guidance. More recently, Flow Planner \citep{flowplanner} employs flow matching to improve the modeling of interactive driving behaviors through coordinated advances in data representation, architecture, and learning.
+
+Although these generative formulations provide expressive representations of multimodal trajectory distributions, effective exploration of behavioral alternatives remains challenging. DiffusionDrive \citep{diffusiondrive} observes substantial overlap among trajectories generated from different noise samples and addresses this issue through anchor-centered Gaussian distributions and truncated denoising. These findings suggest that incorporating structural priors into the generation process can improve behavioral coverage beyond unconstrained stochastic sampling.
+
+Our work shares the motivation of introducing structure into generative planning but differs in both the source of the structural prior and the adaptation mechanism. Rather than learning an anchor-conditioned diffusion model, HCD constructs scene-dependent maneuver corridors from road geometry and obstacle configurations and introduces them into the denoising process of a frozen planner. Consequently, behavioral exploration is adapted to the current driving environment without modifying the pretrained model parameters.
+
+\subsection{Homotopy and Topology-Aware Motion Planning}
+
+Topological representations have been extensively investigated in robotics to address the nonconvexity of collision-free trajectory spaces. \citet{bhattacharya2012} develop computable topological invariants that enable search-based planners to distinguish homology classes and explore alternative navigation strategies. By organizing candidate trajectories according to their relationships with obstacles, these methods provide a structured alternative to unrestricted trajectory-space exploration.
+
+Subsequent works integrate topological reasoning with continuous trajectory optimization. \citet{rosmann2017} maintain multiple topologically distinct trajectories and optimize them using the Timed Elastic Band framework. T-MPC \citep{tmpc} extends this principle to dynamic environments by generating multiple guidance trajectories and independently optimizing them within corresponding homotopy classes. Such hierarchical formulations mitigate the sensitivity of local optimization to initialization while enabling parallel exploration of distinct navigation alternatives.
+
+In autonomous driving, topological reasoning extends beyond spatial obstacle avoidance to encompass temporal interaction and maneuver selection. \citet{syamil_homotopy} formulate longitudinal homotopies through time-dependent boundary constraints and learn to predict these constraints for optimization-based trajectory planning. BeTop \citep{betop} introduces a braid-theoretic representation of multi-agent behavioral topology, using learned interaction structures to guide joint motion prediction and contingency planning. More recently, BraidDiff \citep{braiddiff} incorporates braid-inspired interaction representations and topology-related supervision into diffusion-based trajectory generation.
+
+These approaches demonstrate the utility of explicit topological structure in planning and behavioral modeling. However, classical homotopy-based planners primarily rely on numerical trajectory optimization, whereas learned topology-aware approaches incorporate structural reasoning through model training. HCD investigates a complementary setting in which maneuver-level topological guidance is imposed directly at inference time. Specifically, we use structured corridors to guide parallel denoising and employ local passing-side consistency checks to mitigate behavioral reversion. Rather than exhaustively enumerating homotopy classes, our formulation exploits the structured geometry of driving environments to construct a compact set of behaviorally meaningful alternatives.
+
+\subsection{Safety-Constrained Diffusion and Interactive Planning}
+
+The integration of explicit safety constraints into learned planning systems has received increasing attention. Control barrier functions (CBFs) provide a mathematical framework for characterizing safe sets and enforcing their forward invariance under appropriate system dynamics and feasibility assumptions \citep{ames2017}. Their integration with quadratic programming enables minimally invasive modification of nominal control commands.
+
+Recent studies extend constrained optimization to diffusion-based planning. SafeDiffuser \citep{safediffuser} introduces CBF-based constraints into the denoising process to promote safety during trajectory generation. Projected Diffusion Models \citep{projecteddiffusion} formulate constrained generation through iterative projection onto prescribed feasible sets. In autonomous driving, PC-Diffuser \citep{pc} integrates capsule-based barrier functions and path-consistent corrections into diffusion planning to improve collision avoidance and dynamic feasibility. Beyond generative planning, \citet{zhang2026homotopy} combine homotopy-guided parallel MPC with dynamic CBFs, separating topological guidance from safety-preservation constraints to mitigate optimization infeasibility.
+
+Meanwhile, interactive motion planning emphasizes the dependence of surrounding-agent behavior on ego decisions. DTPP \citep{dtpp} integrates ego-conditioned prediction and cost evaluation within a tree-structured planning framework. BeTop \citep{betop} further incorporates topology-guided interaction modeling into contingency planning, highlighting the importance of considering multiple plausible multi-agent futures.
+
+Our approach connects these research directions through contingent barrier shielding. Instead of applying safety refinement to a single nominal trajectory, HCD evaluates multiple maneuver candidates using their associated neighbor predictions, together with additional motion forecasts and cross-branch prediction uncertainty. An event-triggered selection mechanism further limits unnecessary intervention in nominal driving scenarios. The resulting framework combines structured behavioral exploration and interaction-aware safety refinement while retaining the learned motion prior of a pretrained diffusion planner, without requiring additional model training.
+
+\section{Methodology}
+\label{sec:method}
+
+\subsection{Problem Formulation and Preliminaries}
+\label{sec:preliminaries}
+
+\paragraph{Motion planning.}
+We consider the problem of closed-loop motion planning
+for autonomous driving in dynamic and interactive
+environments. At each planning step, the ego vehicle
+observes a scene context
+\begin{equation}
+    \mathcal{C} =
+    \left\{
+        \mathbf{X}_{e}^{\mathrm{hist}},
+        \mathbf{X}_{n}^{\mathrm{hist}},
+        \mathcal{M}, \mathcal{R}, \mathcal{L}
+    \right\},
+\end{equation}
+where $\mathbf{X}_{e}^{\mathrm{hist}}$ and
+$\mathbf{X}_{n}^{\mathrm{hist}}$ denote the historical
+states of the ego vehicle and neighboring agents,
+respectively, $\mathcal{M}$ represents the HD map,
+$\mathcal{R}$ denotes the navigation route, and
+$\mathcal{L}$ contains traffic light information.
+
+The objective is to generate a future ego trajectory
+$\boldsymbol{\tau} = [\mathbf{x}_1,\ldots,\mathbf{x}_H]$
+over a planning horizon $H$, where
+$\mathbf{x}_h = (x_h,y_h,\psi_h)$ represents the position
+and heading of the ego vehicle at time step $h$. The denoiser
+represents heading by its cosine and sine.
+The generated trajectory should balance collision
+avoidance, drivable-area compliance, route progress,
+and driving comfort.
+
+Since the quality of an ego trajectory depends on the
+future behaviors of surrounding agents, we follow
+\citet{dp} and formulate motion planning
+and prediction as a joint trajectory generation problem:
+\begin{equation}
+    \mathbf{Y}_0 =
+    \left[
+        \boldsymbol{\tau},
+        \boldsymbol{\tau}_{n,1},
+        \ldots,
+        \boldsymbol{\tau}_{n,N}
+    \right],
+\end{equation}
+where $N$ denotes the number of modeled neighboring
+agents.
+
+\paragraph{Diffusion-based joint trajectory generation.}
+A pretrained diffusion planner models the conditional
+joint trajectory distribution
+$p_{\theta}(\mathbf{Y}_0 \mid \mathcal{C})$.
+The forward diffusion process progressively perturbs
+the clean trajectory representation with Gaussian noise:
+\begin{equation}
+    \mathbf{Y}_t =
+    \alpha_t \mathbf{Y}_0 +
+    \sigma_t \boldsymbol{\epsilon},
+    \qquad
+    \boldsymbol{\epsilon}
+    \sim \mathcal{N}(\mathbf{0},\mathbf{I}),
+    \label{eq:forward_diffusion}
+\end{equation}
+where $t$ denotes diffusion time, and
+$\alpha_t$ and $\sigma_t$ define the noise schedule.
+
+Given the encoded scene representation
+$\mathbf{z} = E_{\theta}(\mathcal{C})$,
+the denoising network predicts the clean joint
+trajectory estimate:
+\begin{equation}
+    \hat{\mathbf{Y}}_0^{(t)}
+    =
+    D_{\theta}(\mathbf{Y}_t,t,\mathbf{z}),
+    \label{eq:denoiser}
+\end{equation}
+where $E_{\theta}$ and $D_{\theta}$ denote the
+scene encoder and trajectory denoiser, respectively.
+
+Throughout this work, the pretrained parameters
+$\theta$ remain frozen. Our objective is to extend
+the behavioral exploration capabilities of the planner
+through inference-time intervention, without modifying
+its learned parameters.
+
+\paragraph{Behavioral diversity.}
+Conventional multimodal diffusion planning generates
+multiple trajectory candidates by varying the initial
+noise realization. However, geometric diversity among
+sampled trajectories does not necessarily imply diversity
+in the underlying driving behaviors.
+
+In particular, multiple samples may concentrate around
+the same maneuver despite the existence of alternative
+navigation strategies. This motivates the introduction
+of explicit maneuver-level structure into the reverse
+diffusion process.
+
+
+\subsection{Framework Overview}
+\label{sec:overview}
+
+We propose \textbf{Homotopy-guided CBF Diffusion (HCD)},
+a training-free framework that combines structured
+behavioral exploration with interaction-aware safety
+refinement.
+
+As illustrated in Figure~\ref{fig:pipeline},
+HCD consists of three principal components:
+(i) a structured maneuver corridor generator that
+constructs behavior-specific references from road
+topology and scene geometry;
+(ii) a homotopy-guided parallel diffusion mechanism
+that introduces maneuver structure into a frozen
+generative planner; and
+(iii) a contingent barrier shield that refines candidate
+trajectories using branch-associated predictions and
+geometric safety constraints.
+
+An event-triggered selection mechanism subsequently
+determines whether to retain the nominal diffusion
+trajectory or execute an alternative maneuver.
+
+The overall planning process is formulated as
+\begin{equation}
+\begin{aligned}
+    \mathcal{B}
+    &= \mathcal{G}(\mathcal{C}), \\
+    \mathcal{Y}
+    &= \mathcal{P}_{\theta}(\mathcal{C},\mathcal{B}), \\
+    \widetilde{\mathcal{T}}
+    &= \mathcal{S}(\mathcal{Y},\mathcal{C}), \\
+    \boldsymbol{\tau}^{*}
+    &= \mathcal{A}(\widetilde{\mathcal{T}},\mathcal{C}),
+\end{aligned}
+\label{eq:framework}
+\end{equation}
+where $\mathcal{G}$, $\mathcal{P}_{\theta}$,
+$\mathcal{S}$, and $\mathcal{A}$ denote corridor
+generation, guided diffusion, barrier shielding,
+and trajectory selection, respectively.
+
+All components operate at inference time and require
+no additional model training.
+
+
+\subsection{Homotopy-Guided Parallel Diffusion}
+\label{sec:homotopy_diffusion}
+
+\subsubsection{Structured Maneuver Corridor Generation}
+\label{sec:corridor}
+
+\paragraph{Homotopy-based motivation.}
+In classical motion planning, two collision-free paths
+are homotopic if one can be continuously deformed into
+the other without intersecting obstacles
+\citep{bhattacharya2012,tmpc}.
+
+Formally, let $\mathcal{X}_{\mathrm{free}}$ denote the
+collision-free configuration space, and consider two
+continuous paths $\gamma_a$ and $\gamma_b$ connecting
+the same initial and terminal configurations.
+They are homotopic if there exists a continuous mapping
+\begin{equation}
+    \mathcal{H}:[0,1]\times[0,1]
+    \rightarrow \mathcal{X}_{\mathrm{free}},
+\end{equation}
+such that
+\begin{equation}
+\begin{aligned}
+    \mathcal{H}(s,0) &= \gamma_a(s), \\
+    \mathcal{H}(s,1) &= \gamma_b(s), \\
+    \mathcal{H}(0,\eta) &= \mathbf{x}_{\mathrm{start}}, \\
+    \mathcal{H}(1,\eta) &= \mathbf{x}_{\mathrm{goal}},
+\end{aligned}
+\end{equation}
+for all $s,\eta\in[0,1]$.
+
+This formulation motivates structured exploration of
+navigation alternatives according to their relationships
+with obstacles, rather than relying exclusively on
+geometric variations induced by stochastic sampling.
+
+\paragraph{Maneuver-specific reference construction.}
+Unlike general robotic navigation environments,
+autonomous driving scenes exhibit strong structural
+priors arising from lane connectivity, drivable regions,
+and navigation routes.
+
+We exploit these priors to construct a compact set of
+maneuver alternatives from the HD lane graph
+\begin{equation}
+    \mathcal{G}_{\mathrm{lane}}
+    =
+    (\mathcal{V}_{\mathrm{lane}},
+     \mathcal{E}_{\mathrm{lane}}),
+\end{equation}
+and the drivable region $\mathcal{D}$.
+
+Specifically, we consider up to $K=4$ maneuver branches:
+\begin{equation}
+    \mathcal{B}
+    =
+    \{
+        b_{\mathrm{nom}},
+        b_{\mathrm{yield}},
+        b_{\mathrm{left}},
+        b_{\mathrm{right}}
+    \}.
+    \label{eq:branches}
+\end{equation}
+
+The nominal branch preserves the original scene-conditioned
+diffusion process without maneuver-specific guidance.
+The yield branch represents reduced longitudinal progress,
+allowing the ego vehicle to decelerate or stop in response
+to potential obstructions. The left and right branches
+represent alternative lateral passing maneuvers.
+
+For each guided branch, a reference trajectory is
+constructed as
+\begin{equation}
+    \boldsymbol{\tau}_{\mathrm{ref}}^{(k)}
+    =
+    \mathcal{G}_k
+    (\mathcal{G}_{\mathrm{lane}},
+     \mathcal{D},\mathcal{C}).
+    \label{eq:reference_generation}
+\end{equation}
+
+Whenever available, lateral references follow adjacent
+lanes with compatible driving directions. Otherwise,
+alternative references are constructed using predefined
+lateral offsets within the drivable region.
+
+These references encode coarse maneuver intentions
+rather than final executable trajectories. Their motion
+profiles are subsequently refined by the pretrained
+diffusion model.
+
+Our formulation is inspired by homotopy-based planning,
+but does not require exhaustive enumeration of homotopy
+classes. In particular, the predefined maneuver branches
+need not correspond to distinct mathematical homotopy
+classes in every scene.
+
+
+\subsubsection{Noise-Dependent Reference Guidance}
+\label{sec:reference_guidance}
+
+Direct execution of geometric reference trajectories
+may sacrifice the motion characteristics and interaction
+patterns captured by a learned generative planner.
+We therefore introduce maneuver-specific references
+into the reverse diffusion process while retaining
+the pretrained denoiser.
+
+At diffusion time $t$, the denoiser predicts a clean
+joint trajectory estimate for branch $k$:
+\begin{equation}
+    \hat{\mathbf{Y}}_0^{(k,t)}
+    =
+    D_{\theta}(\mathbf{Y}_t^{(k)},t,\mathbf{z}).
+\end{equation}
+
+We decompose this estimate into ego and neighboring-agent
+components:
+\begin{equation}
+    \hat{\mathbf{Y}}_0^{(k,t)}
+    =
+    \left[
+        \hat{\boldsymbol{\tau}}_0^{(k,t)},
+        \hat{\mathbf{Y}}_n^{(k,t)}
+    \right].
+    \label{eq:joint_decomposition}
+\end{equation}
+
+To introduce the intended maneuver into the predicted ego motion,
+we apply a noise-dependent guidance operator to the normalized position channels:
+\begin{equation}
+\begin{aligned}
+    \bar{\boldsymbol{\tau}}_0^{(k,t)}
+    ={}&
+    \hat{\boldsymbol{\tau}}_0^{(k,t)}
+    \\
+    &+
+    w_k(t)
+    \left(
+        \boldsymbol{\tau}_{\mathrm{ref}}^{(k)}
+        -
+        \hat{\boldsymbol{\tau}}_0^{(k,t)}
+    \right),
+\end{aligned}
+\label{eq:reference_guidance}
+\end{equation}
+where the guidance weight is defined as
+\begin{equation}
+    w_k(t)
+    =
+    \frac{\lambda_k\sqrt{\sigma_t}}
+         {1+\lambda_k\sqrt{\sigma_t}},
+    \qquad
+    \lambda_k \geq 0.
+    \label{eq:guidance_weight}
+\end{equation}
+
+Here, $\lambda_k$ controls the guidance strength of
+branch $k$. For the nominal branch, we set
+$\lambda_0=0$, thereby recovering the original
+scene-conditioned denoising process.
+
+The noise-dependent weighting encourages adherence
+to the intended maneuver during high-noise stages,
+while progressively reducing the influence of the
+reference as the reverse process approaches a clean
+trajectory.
+
+\paragraph{Proximal interpretation.}
+The guidance operator in
+Eq.~\eqref{eq:reference_guidance}
+admits a regularized least-squares interpretation.
+Specifically, the refined ego trajectory is the solution
+to the following optimization problem:
+\begin{equation}
+\begin{aligned}
+    \min_{\boldsymbol{\tau}}\quad
+    &
+    \frac{1}{2}
+    \left\|
+        \boldsymbol{\tau}
+        -
+        \hat{\boldsymbol{\tau}}_0^{(k,t)}
+    \right\|_2^2
+    \\
+    &+
+    \frac{\lambda_k\sqrt{\sigma_t}}{2}
+    \left\|
+        \boldsymbol{\tau}
+        -
+        \boldsymbol{\tau}_{\mathrm{ref}}^{(k)}
+    \right\|_2^2.
+\end{aligned}
+\label{eq:proximal_objective}
+\end{equation}
+
+Setting the gradient of the objective to zero gives
+the closed-form solution
+\begin{equation}
+    \bar{\boldsymbol{\tau}}_0^{(k,t)}
+    =
+    \frac{
+        \hat{\boldsymbol{\tau}}_0^{(k,t)}
+        +
+        \lambda_k\sqrt{\sigma_t}
+        \boldsymbol{\tau}_{\mathrm{ref}}^{(k)}
+    }{
+        1+\lambda_k\sqrt{\sigma_t}
+    },
+    \label{eq:proximal_solution}
+\end{equation}
+which is equivalent to
+Eq.~\eqref{eq:reference_guidance}.
+
+This interpretation reveals that reference guidance
+balances fidelity to the learned trajectory estimate
+with adherence to the desired maneuver. Furthermore,
+its closed-form solution avoids additional iterative
+optimization within each denoising step. The heading channels
+receive $0.85w_k(t)$ rather than the position weight $w_k(t)$.
+
+Importantly, the guidance operator modifies only the
+ego component of the joint trajectory estimate. The
+neighboring-agent predictions remain directly generated
+by the pretrained denoiser:
+\begin{equation}
+    \bar{\mathbf{Y}}_0^{(k,t)}
+    =
+    \left[
+        \bar{\boldsymbol{\tau}}_0^{(k,t)},
+        \hat{\mathbf{Y}}_n^{(k,t)}
+    \right].
+    \label{eq:joint_guidance}
+\end{equation}
+
+Subsequent denoising steps operate on the resulting
+joint state, allowing different maneuver branches
+to develop distinct associated multi-agent predictions.
+
+
+\subsubsection{Passing-Side Consistency Refinement}
+\label{sec:consistency}
+\label{sec:correction}
+
+Although progressively weakening reference guidance
+allows the diffusion model to recover its learned motion
+characteristics, it may also cause the predicted trajectory
+to revert toward the dominant behavioral prior during
+late-stage denoising.
+
+Such behavioral reversion can undermine the structured
+exploration established in earlier denoising stages.
+To mitigate this issue, we introduce a selective
+passing-side consistency refinement mechanism.
+
+For a relevant static obstacle $o_m$, we define a
+local passing-side signature:
+\begin{equation}
+    \phi_m(\boldsymbol{\tau})
+    =
+    \operatorname{sign}
+    \left(
+        d_{\perp}(\boldsymbol{\tau},o_m)
+    \right),
+    \label{eq:passing_side}
+\end{equation}
+where $d_{\perp}$ denotes the signed lateral distance
+from the closest point on the trajectory to the obstacle center,
+with sign determined by the local path tangent. The check considers
+nearby obstacles that the reference passes with clearance.
+
+For branch $k$, the passing-side consistency indicator
+is given by
+\begin{equation}
+    \chi_k(\boldsymbol{\tau})
+    =
+    \prod_{o_m\in\mathcal{O}_{\mathrm{stat}}}
+    \mathbb{I}
+    \left[
+        \phi_m(\boldsymbol{\tau})
+        =
+        \phi_m(\boldsymbol{\tau}_{\mathrm{ref}}^{(k)})
+    \right],
+    \label{eq:consistency_indicator}
+\end{equation}
+where $\mathcal{O}_{\mathrm{stat}}$ denotes the set
+of relevant static obstacles and $\mathbb{I}[\cdot]$
+is the indicator function.
+
+In addition to passing-side consistency, we evaluate
+a geometric clearance condition to identify trajectories
+that approach obstacles excessively closely.
+
+Let $\mathcal{V}_k(\boldsymbol{\tau})\in\{0,1\}$
+denote a refinement trigger. It is active when the predicted passing
+side disagrees with the reference, clearance is too small, or the
+prediction advances past a pedestrian before which the reference
+yields. For valid bypass branches, insufficient retention of the
+reference's lateral displacement can also trigger refinement.
+The complete guidance operator for each guided branch
+is expressed as
+\begin{equation}
+\mathcal{F}_k(\hat{\boldsymbol{\tau}},t)
+=
+\begin{cases}
+    \mathcal{G}_k^t(\hat{\boldsymbol{\tau}}),
+    & t \geq t_{\mathrm{off}}, \\[2pt]
+    \hat{\boldsymbol{\tau}},
+    & t < t_{\mathrm{off}},\ \mathcal{V}_k=0, \\[2pt]
+    \mathcal{R}_k(\hat{\boldsymbol{\tau}}),
+    & t < t_{\mathrm{off}},\ \mathcal{V}_k=1,
+\end{cases}
+\label{eq:consistency_guidance}
+\end{equation}
+where $\mathcal{G}_k^t$ denotes the noise-dependent
+reference guidance operator in
+Eq.~\eqref{eq:reference_guidance},
+$t_{\mathrm{off}}$ defines the transition to selective
+refinement, and $\mathcal{R}_k$ denotes reference re-anchoring. For a valid
+bypass, let $(s_h,d_h)$ be the predicted station and lateral offset
+relative to the nominal lane centerline. Let $d_h^\star=d_{\mathrm{ref}}(s_h)$
+be the reference offset at the same station. The bypass correction is
+\begin{equation}
+    d'_h=a d_h+(1-a)d_h^\star,\qquad 0\leq a\leq 0.35,
+    \label{eq:projection}
+\end{equation}
+where $a$ is estimated from the fit of the predicted lateral
+offsets to the reference offsets and clipped. We reconstruct the
+Cartesian poses at the predicted stations and recompute heading.
+For other inconsistent guided branches, the correction instead
+blends the final clean estimate with the incoming sample and its
+reference (Appendix~\ref{app:implementation}).
+
+For the nominal branch, $\mathcal{F}_0$ is the identity
+operator at every diffusion step.
+
+As illustrated in Figure~\ref{fig:denoising},
+this mechanism permits unrestricted learned refinement
+during late-stage denoising whenever the predicted
+trajectory remains consistent with its intended passing
+behavior. Reference corrections are introduced only when a refinement trigger is active.
+
+Unlike continuous reference tracking, selective
+re-anchoring reduces unnecessary geometric intervention
+while mitigating behavioral reversion.
+
+We emphasize that the proposed passing-side signature
+is a local maneuver-consistency representation rather
+than a complete homotopy invariant. It does not
+explicitly encode all temporal interaction orders
+or guarantee global homotopy preservation.
+
+
+\begin{figure*}[t]
+\centering
+\textbf{Schematic illustration. Percentages are not measured.}\par\smallskip
+\includegraphics[width=.76\textwidth]{figures/hcd_retention_schematic.png}
+\caption{Illustration of how a guided branch can lose its intended maneuver during sampling and filtering. The trajectories and retention percentages are schematic and are not benchmark measurements. The measured replay is shown in Figure~\ref{fig:denoising_measured}.}
+\label{fig:denoising}
+\end{figure*}
+
+\subsubsection{Batched Parallel Denoising}
+\label{sec:parallel_diffusion}
+
+To efficiently explore multiple maneuver alternatives,
+we share the scene representation across all branches.
+The scene encoder is evaluated once:
+\begin{equation}
+    \mathbf{z}=E_{\theta}(\mathcal{C}).
+\end{equation}
+
+The noisy joint trajectory states are organized into
+a batch:
+\begin{equation}
+    \mathbf{Y}_t^{\mathrm{batch}}
+    =
+    \left[
+        \mathbf{Y}_t^{(0)},\ldots,
+        \mathbf{Y}_t^{(K-1)}
+    \right].
+\end{equation}
+
+At each reverse diffusion step, the frozen denoiser
+processes all branches in parallel:
+\begin{equation}
+    \hat{\mathbf{Y}}_0^{\mathrm{batch}}
+    =
+    D_{\theta}
+    (\mathbf{Y}_t^{\mathrm{batch}},t,\mathbf{z}).
+\end{equation}
+
+The branch-specific guidance operators are subsequently
+applied to the ego components:
+\begin{equation}
+    \tilde{\boldsymbol{\tau}}_0^{(k,t)}
+    =
+    \mathcal{F}_k
+    (\hat{\boldsymbol{\tau}}_0^{(k,t)},t).
+\end{equation}
+
+The reverse diffusion process is advanced using
+DPM-Solver++ \citep{solver}, with the guided
+clean trajectory estimates replacing the corresponding
+ego components of the original denoiser outputs.
+
+Upon completion of the reverse diffusion process,
+we obtain a set of joint trajectory candidates:
+\begin{equation}
+    \mathcal{Y}
+    =
+    \left\{
+        \left(
+            \hat{\boldsymbol{\tau}}^{(k)},
+            \hat{\mathbf{Y}}_n^{(k)}
+        \right)
+    \right\}_{k=0}^{K-1}.
+    \label{eq:joint_candidates}
+\end{equation}
+
+Each candidate contains an ego trajectory together with
+its associated neighboring-agent predictions.
+The shared encoding and batched decoding scheme avoids
+redundant scene encoding across maneuver branches.
+
+
+\subsection{Contingent Barrier Shielding}
+\label{sec:shielding}
+
+Structured behavioral exploration increases the
+availability of alternative maneuvers but does not
+inherently guarantee collision avoidance or drivable-area
+compliance.
+
+Furthermore, evaluating different ego trajectories
+against a single prediction of surrounding-agent motion
+may overlook maneuver-dependent interaction patterns.
+
+We therefore introduce contingent barrier shielding
+to refine each candidate according to its associated
+neighbor predictions, complementary motion forecasts,
+and geometric safety requirements.
+
+
+\subsubsection{Branch-Conditioned Interaction Modeling}
+\label{sec:interaction}
+
+For branch $k$, the joint diffusion process generates
+the neighboring-agent predictions
+\begin{equation}
+    \hat{\mathbf{Y}}_n^{(k)}
+    =
+    \left\{
+        \hat{\boldsymbol{\tau}}_{n,j}^{(k)}
+    \right\}_{j=1}^{N}.
+\end{equation}
+
+Rather than evaluating all candidates against a shared
+neighbor forecast, we retain the correspondence between
+each ego trajectory and its jointly generated
+neighboring-agent trajectories.
+
+Nevertheless, learned predictions may remain unreliable
+under distribution shift. We therefore introduce a
+complementary constant-velocity forecast:
+\begin{equation}
+    \mathbf{p}_{j,\mathrm{CV}}(u)
+    =
+    \mathbf{p}_j(0)+u\mathbf{v}_j(0),
+    \label{eq:cv_prediction}
+\end{equation}
+where $u$ denotes physical time along the planning
+horizon.
+
+We further exploit disagreement among the branch-associated
+neighbor predictions as a proxy for prediction uncertainty.
+The additional uncertainty margin is defined as
+\begin{equation}
+    m_{\mathrm{unc},j}(u)
+    =
+    \min
+    \left(
+        \bar{\sigma},
+        \beta\sigma_{\mathrm{ens},j}(u)
+    \right),
+    \label{eq:uncertainty_margin}
+\end{equation}
+where $\beta$ controls margin inflation and $\bar{\sigma}$ caps it.
+Writing $\bar{\mathbf{p}}_j(u)=K^{-1}\sum_k\hat{\mathbf{p}}_j^{(k)}(u)$,
+we compute cross-branch dispersion as
+\begin{equation}
+\sigma_{\mathrm{ens},j}(u)=
+\sqrt{\frac{1}{K}\sum_k
+\|\hat{\mathbf{p}}_j^{(k)}(u)-\bar{\mathbf{p}}_j(u)\|_2^2}.
+\end{equation}
+This statistic measures disagreement and can reflect differences in
+the ego maneuvers as well as prediction uncertainty.
+
+The resulting formulation accounts for maneuver-associated
+agent predictions while introducing additional robustness
+against prediction disagreement.
+
+
+\subsubsection{Barrier-Based Safety Specifications}
+\label{sec:barrier}
+
+Inspired by control barrier functions
+\citep{ames2017}, we formulate geometric safety
+requirements using scalar barrier functions whose
+nonnegative values indicate satisfaction of the
+corresponding modeled constraints.
+
+\paragraph{Static obstacle avoidance.}
+We employ a three-disc approximation of the ego vehicle
+footprint to evaluate static obstacle clearance.
+The static obstacle barrier is expressed as
+\begin{equation}
+    h_{\mathrm{stat},m}(\mathbf{x}_u)
+    =
+    d_{\mathrm{disc}}(\mathbf{x}_u,o_m)
+    -
+    m_{\mathrm{stat}},
+    \label{eq:static_barrier}
+\end{equation}
+where $d_{\mathrm{disc}}$ denotes the geometric clearance
+under the multi-disc approximation and $m_{\mathrm{stat}}$
+is a prescribed safety margin.
+
+\paragraph{Dynamic agent avoidance.}
+For neighboring agent $j$ and maneuver branch $k$,
+we define the dynamic collision barrier as
+\begin{equation}
+\begin{aligned}
+    h_{\mathrm{dyn},j}^{(k)}(\mathbf{x}_u)
+    ={}&
+    \left\|
+        \mathbf{p}_{e}(u)
+        -
+        \hat{\mathbf{p}}_j^{(k)}(u)
+    \right\|_2
+    \\
+    &-
+    \left(
+        R_e+R_j+m_{\mathrm{dyn}}
+        +m_{\mathrm{unc},j}(u)
+    \right),
+\end{aligned}
+\label{eq:dynamic_barrier}
+\end{equation}
+where $R_e$ and $R_j$ denote effective collision radii
+and $m_{\mathrm{dyn}}$ is the nominal dynamic safety
+margin.
+
+An additional dynamic barrier is evaluated using the
+constant-velocity forecast in
+Eq.~\eqref{eq:cv_prediction}, providing a complementary
+assessment of potential collision risks.
+
+\paragraph{Drivable-area compliance.}
+To prevent obstacle avoidance maneuvers from introducing
+road-boundary violations, we evaluate the signed distance
+of the ego vehicle corners to the drivable-area boundary:
+\begin{equation}
+\begin{aligned}
+    h_{\mathrm{road}}(\mathbf{x}_u)
+    ={}&
+    \min_{c\in\{1,2,3,4\}}
+    d_{\mathrm{signed}}
+    \left(
+        \mathbf{p}_{e,c}(u),
+        \partial\mathcal{D}
+    \right)
+    \\
+    &-m_{\mathrm{road}},
+\end{aligned}
+\label{eq:road_barrier}
+\end{equation}
+where $\mathbf{p}_{e,c}$ denotes the position of the
+$c$-th corner of the ego vehicle, and $m_{\mathrm{road}}$
+is a road-boundary safety margin.
+
+The signed distance is positive inside the drivable
+region and negative outside it.
+
+Collectively, these barriers define a candidate-specific
+modeled safe set:
+\begin{equation}
+    \mathcal{X}_{\mathrm{safe}}^{(k)}(u)
+    =
+    \left\{
+        \mathbf{x}_u
+        \mid
+        h_i^{(k)}(\mathbf{x}_u)\geq 0,
+        \ \forall i\in\mathcal{I}_k
+    \right\},
+    \label{eq:safe_set}
+\end{equation}
+where $\mathcal{I}_k$ indexes all relevant static,
+dynamic, and road-boundary constraints.
+
+
+\subsubsection{Minimally Invasive Trajectory Refinement}
+\label{sec:refinement}
+
+The objective of contingent barrier shielding is to
+reduce predicted safety violations while minimizing
+unnecessary deviations from the diffusion-generated
+trajectory.
+
+We adopt a two-stage refinement procedure that separates
+lateral trajectory correction from longitudinal speed
+adjustment.
+
+\paragraph{Lateral barrier-regularized optimization.}
+Given a generated ego trajectory
+$\hat{\boldsymbol{\tau}}^{(k)}$, we parameterize lateral
+corrections using B-spline basis functions:
+\begin{equation}
+    \Delta d^{(k)}(u)
+    =
+    \sum_{\ell=1}^{M}
+    B_{\ell}(u)c_{\ell}^{(k)},
+    \label{eq:bspline}
+\end{equation}
+where $B_{\ell}(u)$ denotes the $\ell$-th basis function
+and $c_{\ell}^{(k)}$ is its corresponding optimization
+coefficient.
+
+The corrected lateral trajectory is given by
+\begin{equation}
+    d^{(k)}(u)
+    =
+    \hat{d}^{(k)}(u)+\Delta d^{(k)}(u).
+\end{equation}
+
+Using local linear approximations of the barrier
+constraints, we solve the box-constrained soft-penalty objective
+\begin{equation}
+\begin{aligned}
+  \min_{\|\mathbf{c}\|_\infty\leq c_{\max}}\quad
+  &\tfrac12\mathbf{c}^{\top}Q\mathbf{c}\\
+  &+\tfrac{\rho}{2}\|[A\mathbf{c}-\mathbf{b}]_+\|_2^2,
+\end{aligned}
+\label{eq:shield_qp}
+\end{equation}
+where $A\mathbf{c}\leq\mathbf{b}$ represents linearized
+clearance conditions, $[\cdot]_+$ is the elementwise positive
+part, and $Q$ penalizes displacement and variation in the
+correction. The finite penalty permits residual violations.
+We re-evaluate the nonlinear barriers after applying the
+candidate correction.
+
+\paragraph{Longitudinal safety refinement.}
+Following lateral correction, residual collision risks
+are addressed through longitudinal speed adjustment.
+
+The shield searches for a minimally invasive braking
+profile that reduces remaining static or dynamic
+collision risks while retaining the corrected path
+geometry whenever possible.
+
+Candidates that already satisfy the modeled barrier
+conditions bypass unnecessary refinement.
+
+The same shielding procedure is applied to every
+maneuver branch:
+\begin{equation}
+    \tilde{\boldsymbol{\tau}}^{(k)}
+    =
+    \mathcal{S}
+    \left(
+        \hat{\boldsymbol{\tau}}^{(k)},
+        \hat{\mathbf{Y}}_n^{(k)},
+        \mathcal{C}
+    \right).
+    \label{eq:shield_output}
+\end{equation}
+
+We note that the proposed shield performs
+barrier-regularized trajectory refinement rather than
+establishing formal forward invariance. In particular,
+soft constraints and uncertain agent predictions
+preclude unconditional safety guarantees.
+
+
+\subsection{Event-Triggered Trajectory Selection}
+\label{sec:selection}
+
+Although structured exploration and barrier refinement
+provide additional maneuver alternatives, unnecessary
+intervention may degrade the behavior of the pretrained
+planner in routine driving scenarios.
+
+To mitigate this issue, we introduce an event-triggered
+selection mechanism that prioritizes the nominal
+diffusion trajectory whenever intervention is unnecessary.
+
+Specifically, we define four intervention indicators:
+\begin{equation}
+    e_{\mathrm{safe}},
+    e_{\mathrm{route}},
+    e_{\mathrm{obs}},
+    e_{\mathrm{stall}}
+    \in\{0,1\},
+\end{equation}
+corresponding to predicted safety violations, route
+inconsistency, structural road obstructions, and
+insufficient longitudinal progress, respectively.
+
+The intervention gate is defined as
+\begin{equation}
+    g =
+    e_{\mathrm{safe}}
+    \lor e_{\mathrm{route}}
+    \lor e_{\mathrm{obs}}
+    \lor e_{\mathrm{stall}}
+    \lor e_{\mathrm{hold}}.
+    \label{eq:event_gate}
+\end{equation}
+
+Here $e_{\mathrm{hold}}$ keeps selection active briefly after a
+previously selected non-nominal maneuver. The safety indicator
+includes shield intervention or a residual violation on the
+nominal branch. When the gate is inactive, the filtered nominal
+trajectory is retained. Otherwise, all
+shield-refined candidates are evaluated using a
+multi-criteria scoring function inspired by
+simulation-based proposal selection
+\citep{pdm}:
+\begin{equation}
+    J^{(k)}
+    =
+    \sum_{\ell=1}^{L}
+    w_{\ell}
+    f_{\ell}
+    (\tilde{\boldsymbol{\tau}}^{(k)},\mathcal{C}),
+    \label{eq:selection_score}
+\end{equation}
+where $f_{\ell}$ denotes a planning quality criterion
+and $w_{\ell}$ is its corresponding weight.
+
+The score combines residual collision and road-boundary violations,
+route progress and connectivity, intervention magnitude,
+lateral displacement, dynamic clearance, braking, oncoming-lane
+exposure, a nominal preference, and mode hysteresis. An invalid
+corridor also receives a fixed penalty.
+
+The final trajectory is selected according to
+\begin{equation}
+    \boldsymbol{\tau}^{*}
+    =
+    \begin{cases}
+        \tilde{\boldsymbol{\tau}}^{(0)},
+        & g=0, \\[3pt]
+        \tilde{\boldsymbol{\tau}}^{(k^{*})},
+        & g=1,
+    \end{cases}
+    \label{eq:final_trajectory}
+\end{equation}
+where
+\begin{equation}
+    k^{*}
+    =
+    \arg\max_{k\in\{0,\ldots,K-1\}}
+    J^{(k)}.
+    \label{eq:branch_selection}
+\end{equation}
+
+This nominal-preserving strategy limits unnecessary
+deviations from the pretrained planning behavior while
+enabling structured intervention in challenging driving
+scenarios.
+
+The selected trajectory is executed in a receding-horizon
+manner, and the entire planning process is repeated
+as new scene observations become available.
+
+The overall inference procedure is summarized in
+Algorithm~\ref{alg:hcd}.
+
+\begin{algorithm}[t]
+\caption{Homotopy-guided CBF Diffusion (HCD)}
+\label{alg:hcd}
+\begin{algorithmic}[1]
+\REQUIRE Scene $\mathcal{C}$, frozen $E_\theta,D_\theta$, diffusion schedule
+\STATE Construct maneuver references $\mathcal{B}$ from $\mathcal{C}$
+\STATE Encode $\mathbf z\gets E_\theta(\mathcal{C})$ once
+\STATE Initialize the batch; warm-start the guided ego states
+\FOR{each DPM-Solver++ step}
+  \STATE Predict clean ego and neighbor trajectories for all branches
+  \STATE Apply $\mathcal{F}_k$ to each ego estimate; retain its neighbors
+  \STATE Advance the batched solver with the modified estimates
+\ENDFOR
+\STATE Apply the final clean prediction and consistency refinement
+\STATE Compute the cross-branch neighbor forecast dispersion
+\FOR{each maneuver branch $k$}
+  \STATE Filter its ego trajectory using the associated neighbor forecast
+\ENDFOR
+\STATE Evaluate gate $g$ using the nominal branch and the previous choice
+\IF{$g=0$}
+  \STATE $\boldsymbol{\tau}^{*}\gets\tilde{\boldsymbol{\tau}}^{(0)}$
+\ELSE
+  \STATE Select the filtered trajectory with the highest score
+\ENDIF
+\STATE \textbf{return} $\boldsymbol{\tau}^{*}$
+\end{algorithmic}
+\end{algorithm}
+
+\input{experiments}
+\input{discussion}
+\bibliography{references}
+\bibliographystyle{icml2027}
+\clearpage
+\appendix
+\onecolumn
+\input{appendix}
+\end{document}

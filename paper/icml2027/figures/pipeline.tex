@@ -1,0 +1,46 @@
+% Vector schematic. Coordinates are in mm at the final column-pair width.
+\begin{tikzpicture}[x=1mm,y=1mm,>=Stealth,font=\sffamily\footnotesize,
+  flow/.style={->,draw=ink,line width=.65pt},
+  box/.style={rounded corners=1.3mm,fill=ice,draw=ice},
+  lab/.style={anchor=west,font=\sffamily\bfseries\footnotesize,text=ink}]
+\foreach \x/\name in {0/Map references,41/Joint diffusion,84/Local correction,127/Shield and select}{
+  \node[lab] at (\x,33.8) {\name};
+  \path[box] (\x,1) rectangle ++(37,29);
+}
+\foreach \x in {37,78,121}{\draw[flow] (\x,15.5) -- ++(4,0);}
+% Four maneuver references
+\fill[white] (2,10) rectangle (35,27);
+\foreach \y in {15.5,21.5}{\draw[dashed,draw=slate!55] (2,\y)--(35,\y);}
+\fill[brick!85,rounded corners=.4mm] (22.4,16.8) rectangle (26.6,20.2);
+\draw[ink,thick,->] (4,18.5)--(21.5,18.5);
+\draw[amber,very thick,->] (4,17.7)--(15,17.7);
+\draw[sea,thick,->] (4,18.5).. controls (15,18.5) and (14,24.3)..(21,24.3)--(33,24.3);
+\draw[indigo,thick,->] (4,18.5).. controls (15,18.5) and (14,12.7)..(21,12.7)--(33,12.7);
+\node[text=ink] at (18.5,5.6) {Four maneuvers};
+% Shared frozen model
+\node[text=ink] at (59.5,26) {One scene encoding};
+\fill[white,rounded corners=.6mm] (52,9) rectangle (67,22.8);
+\node[align=center,text=ink] at (59.5,16) {Frozen\\DiT};
+\foreach \y/\col in {21/ink,17.7/amber,14.4/sea,11.1/indigo}{
+  \draw[\col,thick,->] (43,\y) -- (51,\y);
+  \draw[\col,thick,->] (68,\y) -- (76,\y);
+}
+\node[text=ink] at (59.5,5.6) {Ego + neighbors};
+% Projection at the predicted station
+\fill[white] (86,10) rectangle (119,27);
+\draw[slate,dashed] (87,15)--(118,15);
+\draw[sea!60!black,densely dotted,thick] (87,15)..controls (96,15) and (96,24)..(107,24)--(118,24);
+\draw[slate,thick] (87,15)..controls (98,15) and (99,16.6)..(107,16.6)--(118,16.6);
+\draw[sea,very thick] (87,15)..controls (96,15) and (96,22)..(107,22)--(118,22);
+\foreach \x in {108,115}{\draw[flow] (\x,16.8)--(\x,21.7);}
+\node[text=ink] at (102.5,5.6) {Fixed station $s$};
+% Safety filter and selection
+\foreach \y/\col in {25/ink,20.5/amber,16/sea,11.5/indigo}{
+  \draw[\col,thick] (129,\y)--(135,\y);
+  \filldraw[fill=white,draw=\col,rounded corners=.4mm] (135,\y-1.5) rectangle (142,\y+1.5);
+  \draw[\col,thick] (142,\y)--(146,\y)--(151,18.25);
+}
+\fill[ink] (151,18.25) circle (1.1mm);
+\draw[sea,very thick,->] (152,18.25)..controls (156,18.25) and (156,22)..(162,22);
+\node[text=ink] at (145.5,5.6) {One plan per tick};
+\end{tikzpicture}

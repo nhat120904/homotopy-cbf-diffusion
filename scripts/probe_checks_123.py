@@ -273,6 +273,8 @@ def _run_directional_batch(
     inject_mode: str,
     use_hdg: bool,
     near_nbr_mask: np.ndarray,
+    *,
+    trajectory_capture: Optional[Dict[str, np.ndarray]] = None,
 ) -> List[Dict[str, Any]]:
     _, _, _, other_4, cur_4 = _make_b0_inputs(sample_kw, bsz=4)
     dec, ns, timesteps = base["dec"], base["ns"], base["timesteps"]
@@ -344,7 +346,10 @@ def _run_directional_batch(
         x_fin = cxt4(x_fin, t_zero, 11)
 
         inv_imm = dec._state_normalizer.inverse(m_imm.reshape(4, p_dim, 1 + t_len, 4))[:, :, 1:, :2].detach().cpu().numpy().astype(np.float64)
-        inv_fin = dec._state_normalizer.inverse(x_fin.reshape(4, p_dim, 1 + t_len, 4))[:, :, 1:, :2].detach().cpu().numpy().astype(np.float64)
+        fin_phys = dec._state_normalizer.inverse(x_fin.reshape(4, p_dim, 1 + t_len, 4))[:, :, 1:]
+        inv_fin = fin_phys[..., :2].detach().cpu().numpy().astype(np.float64)
+        if trajectory_capture is not None:
+            trajectory_capture["final_ego_xycs"] = fin_phys[:, 0].detach().cpu().numpy().astype(np.float64)
 
     imm_ref = base["raw_phys"][step_s + 1 if inject_mode == "x0_inject" else step_s]
     fin_ref = base["base_ego_phys"][:, :2]

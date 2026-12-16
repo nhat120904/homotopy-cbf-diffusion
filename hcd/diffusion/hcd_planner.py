@@ -54,13 +54,15 @@ def lateral_offsets(base_ego: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 class HCDConfig:
     """Configuration for Homotopy-Guided Parallel Diffusion + Contingent CBF-QP."""
 
-    mode_variant: str = "hcd_full"  # "dp_single_cbf" | "hcd_no_cbf" | "hcd_no_homotopy" | "hcd_full" | "dp_high_noise_cbf" | "dp_pdm_offset_cbf" | "dp_corridor_direct_cbf"
+    mode_variant: str = "hcd_full"
     enable_homotopy: bool = True
     enable_hcdp: bool = True
     enable_cbf: bool = True
     enable_supervisory_gate: bool = True
     stall_trigger_steps: int = 20  # 2.0 s @ 10 Hz sustained stall -> deadlock event
     single_mode_only: bool = False
+    share_nominal_neighbors: bool = False
+    random_k_samples: Optional[int] = None
     high_noise_scale: Optional[float] = None
     posthoc_proposal_mode: Optional[str] = None  # None | "pdm_offset" | "corridor_direct"
     t_off: float = 0.003
@@ -79,6 +81,35 @@ class HCDConfig:
     w_oncoming: float = 4.0
     w_hysteresis: float = 1.2
     w_nominal_prior: float = 1.4
+    enable_deadlock_trigger: bool = False
+
+    def triggers_selection(self, safety: bool, route: bool, structure: bool, deadlock: bool) -> bool:
+        return safety or route or structure or (self.enable_deadlock_trigger and deadlock)
+
+
+def _corridor_endpoint_distance(p_end: np.ndarray, corridor: HomotopyCorridor) -> float:
+    """Minimum Euclidean distance from 4s endpoint to a corridor's centerline or reference."""
+    pts = corridor.centerline_ego if corridor.centerline_ego.shape[0] > 0 else corridor.reference_ego[:, :2]
+    if pts.shape[0] == 0:
+        return float("inf")
+    return float(np.sqrt(np.min(np.sum((pts - p_end[None, :]) ** 2, axis=-1))))
+
+
+def _match_realized_corridor(traj_ego: np.ndarray, corridors: List[HomotopyCorridor]) -> HomotopyCorridor:
+    """Assign an unordered random trajectory to its realized valid spatial corridor without slot bias."""
+    p_end = traj_ego[min(39, traj_ego.shape[0] - 1), :2]
+    c0 = corridors[0]
+    d0 = _corridor_endpoint_distance(p_end, c0)
+    best = c0
+    best_dist = float("inf")
+    for c in corridors[1:]:
+        if not c.valid or (c.lane_shift_dir == 0 and c.mode_name not in ("left_corridor", "right_corridor")):
+            continue
+        d_c = _corridor_endpoint_distance(p_end, c)
+        if d_c < 1.8 and d_c < d0 - 0.5 and d_c < best_dist:
+            best = c
+            best_dist = d_c
+    return best
 
 
 def _route_progress_score(traj_ego: np.ndarray, corridor: HomotopyCorridor) -> float:
@@ -102,7 +133,7 @@ def build_hcd_planner(
     device: str = "cpu",
     cbf_cfg: Optional[CBFConfig] = None,
 ) -> Any:
-    """Factory for `hcd_full` and its 3 clean ablations (`dp_single_cbf`, `hcd_no_cbf`, `hcd_no_homotopy`)."""
+    """Build the full planner or one of its experimental controls."""
     if variant == "dp_single_cbf":
         hcfg = HCDConfig(
             mode_variant=variant,
@@ -124,13 +155,34 @@ def build_hcd_planner(
             enable_cbf=True,
             single_mode_only=False,
         )
-    elif variant in ("hcd_full", "hcd_no_hcdp"):
+    elif variant in ("hcd_full", "hcd_no_hcdp", "hcd_no_deadlock", "hcd_with_deadlock"):
         hcfg = HCDConfig(
             mode_variant=variant,
             enable_homotopy=True,
             enable_hcdp=variant != "hcd_no_hcdp",
+            enable_deadlock_trigger=variant == "hcd_with_deadlock",
             enable_cbf=True,
             single_mode_only=False,
+        )
+    elif variant == "hcd_shared_nbr":
+        hcfg = HCDConfig(
+            mode_variant=variant,
+            enable_homotopy=True,
+            enable_hcdp=True,
+            enable_cbf=True,
+            single_mode_only=False,
+            share_nominal_neighbors=True,
+        )
+    elif variant in ("dp_random_k4_cbf", "dp_random_k16_cbf"):
+        k_rand = 4 if variant == "dp_random_k4_cbf" else 16
+        hcfg = HCDConfig(
+            mode_variant=variant,
+            enable_homotopy=False,
+            enable_hcdp=False,
+            enable_cbf=True,
+            single_mode_only=False,
+            warm_start_alpha=0.0,
+            random_k_samples=k_rand,
         )
     elif variant == "dp_high_noise_cbf":
         # B1 Ablation 1: Unguided K=4 with inflated latent noise temperature (sigma=1.25 on k>=1) + exact same Shield & Selector
@@ -273,6 +325,23 @@ def build_hcd_planner(
                         )
                         t_left, t_right = lateral_offsets(base_ego)
                         ego_trajs = np.stack([base_ego, t_yield, t_left, t_right][:K], axis=0)
+                elif self.hcd_cfg.random_k_samples is not None:
+                    sampler_corridors = [corridors[0]] * int(self.hcd_cfg.random_k_samples)
+                    ego_trajs, nbr_trajs, hcdp_triggers = sample_homotopy_parallel_diffusion(
+                        decoder=self._planner.decoder,
+                        encoder_outputs=enc_out,
+                        norm_inputs=norm_inputs,
+                        corridors=sampler_corridors,
+                        obstacle_xyr_ego=None,
+                        ped_xy_ego=None,
+                        t_off=self.hcd_cfg.t_off,
+                        diffusion_steps=self.hcd_cfg.diffusion_steps,
+                        warm_start_alpha=0.0,
+                        enable_homotopy_guidance=False,
+                        enable_hcdp=False,
+                        seed=step_seed,
+                        high_noise_scale=self.hcd_cfg.high_noise_scale,
+                    )
                 else:
                     ped_xy = (
                         obstacles.dyn_init_xy[obstacles.dyn_is_ped]
@@ -294,8 +363,10 @@ def build_hcd_planner(
                         seed=step_seed,
                         high_noise_scale=self.hcd_cfg.high_noise_scale,
                     )
+                    if self.hcd_cfg.share_nominal_neighbors and len(nbr_trajs) > 1:
+                        nbr_trajs = np.repeat(nbr_trajs[:1], len(nbr_trajs), axis=0)
 
-            K = len(corridors)
+            K = int(ego_trajs.shape[0])
             Pn = nbr_trajs.shape[1]
             nbr_past = inputs["neighbor_agents_past"][0, :Pn, -1].detach().cpu().numpy()
             nbr_valid = np.sum(np.abs(nbr_past[:, :4]) > 1e-6, axis=-1) > 0
@@ -325,7 +396,11 @@ def build_hcd_planner(
                         nbr_lw=nbr_lw,
                         nbr_ens_std=nbr_ens_std,
                         cfg=self.cbf_cfg,
-                        speed_limit=corridors[k].speed_limit,
+                        speed_limit=(
+                            corridors[0].speed_limit
+                            if self.hcd_cfg.random_k_samples is not None
+                            else corridors[k].speed_limit
+                        ),
                     )
                 else:
                     # Evaluate barriers for mode selection WITHOUT modifying the trajectory
@@ -371,11 +446,11 @@ def build_hcd_planner(
             elif (v0_cur > 1.0) or (b0_prog_4s > 6.0) or (not nom_blocked) or c0.red_light_ahead:
                 self._stall_steps = 0
 
-            # Four objective, scenario-agnostic supervisory triggers:
+            # Core objective, scenario-agnostic supervisory triggers (plus optional deadlock ablation, off by default):
             #   (1) Safety violation / shield intervention on nominal Branch 0
             #   (2) Route-topology disconnection (must change lane to reach goal)
             #   (3) Physical unmodeled roadblock structure (cones / barriers / czone signs)
-            #   (4) Sustained progress deadlock (>= stall_trigger_steps) under non-red light
+            #   (4) Optional opt-in stall deadlock trigger (>= stall_trigger_steps) under non-red light
             evt_safety = bool(
                 r0.intervened or ((r0.max_static_viol + r0.max_dyn_viol + r0.max_dac_viol) > 1e-4)
             )
@@ -386,7 +461,9 @@ def build_hcd_planner(
                 and (not c0.red_light_ahead)
                 and (self._stall_steps >= self.hcd_cfg.stall_trigger_steps)
             )
-            evt_any = evt_safety or evt_route or evt_structure or evt_deadlock
+            # Log the same stall predicate in both arms. Only its ability to
+            # open the selector or refresh the hold is ablated.
+            evt_any = self.hcd_cfg.triggers_selection(evt_safety, evt_route, evt_structure, evt_deadlock)
 
             supervisory_active = (
                 (not self.hcd_cfg.enable_supervisory_gate)
@@ -400,7 +477,11 @@ def build_hcd_planner(
             else:
                 scores = np.zeros(K, dtype=np.float64)
                 for k in range(K):
-                    c = corridors[k]
+                    c = (
+                        _match_realized_corridor(results[k].trajectory_ego, corridors)
+                        if self.hcd_cfg.random_k_samples is not None
+                        else corridors[k]
+                    )
                     r = results[k]
                     coll_viol = r.max_static_viol + r.max_dyn_viol
                     prog = _route_progress_score(r.trajectory_ego, c)

@@ -1,49 +1,57 @@
-# HCD paper story
+# Preserving Maneuver Choices in a Frozen Diffusion Planner
 
-**Homotopy-Guided Parallel Diffusion with Contingent Barrier Shielding**
+**HCD combines homotopy-guided diffusion with control barrier function (CBF) shielding.** The central idea is to preserve a spatial choice during generation, let the learned planner shape the motion within that choice, and check whether the resulting maneuver is still feasible before acting.
 
-> Can a frozen diffusion planner handle unfamiliar driving situations better by exploring and preserving distinct feasible maneuvers at inference time, while retaining the safety, progress, and comfort of its ordinary driving?
+## 1. Motivation
 
-The central question is about generalization without retraining. The paper asks how much each of three factors contributes to that goal — stochastic exploration, explicit structure over maneuvers, and diffusion conditioned on that structure.
+A parked vehicle blocks the lane. The planner samples trajectories with different speeds and stopping distances, yet every trajectory ends behind the vehicle. If the adjacent lane is clear, the planner has missed a useful bypass. If an oncoming car occupies that lane, waiting may be the best decision. A useful planner must keep the option to pass available without committing to it prematurely.
 
-## Motivation and failure mode
+The practical goal is to improve closed-loop driving in unfamiliar situations without retraining the planner. Any gain must be weighed against its cost in ordinary driving, including unnecessary interventions, reduced progress, and passenger discomfort.
 
-Imagine a car approaching a blocked lane. Its planner samples trajectories that differ in speed, curvature, and stopping distance. Every one ends behind the obstruction. If a safe bypass exists, the car may remain stuck even though its samples look diverse. If oncoming traffic closes the gap, waiting may be exactly the right decision.
+## 2. Research gap
 
-This example separates **geometric diversity**, the spread of sampled trajectories, from **functional maneuver coverage**, the range of distinct, task-relevant actions the planner can feasibly take. The failure of interest occurs when a useful alternative is available in the scene yet absent from the planner's choices. We call this loss of coverage *maneuver collapse*.
+Sampling can produce many distinct trajectories that realize the same behavior. Geometric planning can propose a different passing side, but a reference path alone leaves the timing of the interaction unresolved. A local safety filter can correct a proposed trajectory, yet it has limited scope to recover an alternative that disappeared during generation.
 
-## Hypothesis and proposed causal explanation
+This leaves an attribution problem. When a structured planner succeeds, how much came from proposing a different route around the obstacle, how much from the learned motion prior, and how much from safety filtering and selection?
 
-**Working hypothesis.** Under distribution shift, a frozen planner may concentrate its samples around familiar behavior. Increasing sampling variability can widen the spread within that behavior while leaving a necessary alternative unexplored.
+## 3. Research question
 
-One possible mechanism is **asymmetric responsiveness during denoising**. A change in timing may persist while an equally large displacement across the road fades. A trajectory initially headed around an obstruction could then return to the blocked lane. If every candidate loses the bypass, selection alone cannot recover it.
+> When a feasible maneuver is missing from a frozen planner’s samples, can preserving its spatial identity through denoising improve closed-loop execution, and what does that intervention cost when ordinary driving already works?
 
-The same resistance to lateral displacement could help the car stay in its lane during routine driving. The scientific question is when that tendency suppresses a useful alternative. A directional response gap alone establishes neither the cause of a closed-loop failure nor the origin of the learned preference in training.
+## 4. Hypothesis
 
-## Characterization and causal tests
+**Geometric diversity can grow while functional coverage stalls.** We define coverage by whether the candidate set contains a trajectory that realizes an independently specified maneuver and satisfies the relevant feasibility checks. A wider lateral spread alone says little about whether any trajectory passes the obstruction.
 
-| Question | Evidence that distinguishes the explanations |
-| --- | --- |
-| Does more sampling recover the missing maneuver? | Compare geometric spread with coverage of independently assessed feasible maneuvers as sampling effort and noise vary. |
-| Does denoising erase an alternative? | From the same scene and trajectory state, compare matched longitudinal and lateral interventions. Track both the immediate response and whether the final trajectory still realizes the intended maneuver. |
-| Does that loss matter for driving? | Where a bypass is feasible and needed, test whether preserving it restores the candidate and improves closed-loop execution. Include scenes where waiting is appropriate. |
+**Directional responsiveness may explain part of this gap.** In the frozen planner under study, equally sized perturbations along and across the road may survive denoising to different degrees. If a lateral change fades while a longitudinal change persists, the planner may retain a different speed profile yet lose the intended passing side. This predicts where a spatial consistency constraint should help. It also predicts limited benefit when the missing decision concerns timing or yielding.
 
-Trace each failure from the availability of a route through generation, shielding, selection, and execution. If the planner retains a feasible bypass but repeatedly abandons it during replanning, the explanation must address that later decision. If a response gap persists without predicting lost maneuvers, narrow the claim to a property of the studied planner.
+## 5. Investigation and causal test
 
-## Methodological contribution
+Measure the response to matched directional perturbations from the same state and denoising history. Then test whether weak lateral retention predicts loss of a specific feasible bypass. Assess feasibility independently of the planner’s own corridor labels. Distinguish scenes where passing is useful from those where waiting is appropriate.
 
-HCD uses road structure to express **which alternatives to explore**, the frozen motion prior to shape **how to carry them out**, and interaction-aware assessment to decide **when to act**.
+The decisive intervention toggles passing-side preservation while holding the proposed corridors, initial noise, forecasts used for comparison, shield, and selection policy fixed. Track the same maneuver through generation, filtering, selection, and execution across replanning cycles. Compare paired closed-loop outcomes over the full predefined scene groups.
 
-1. **Homotopy-guided corridors** distinguish spatial alternatives such as passing an obstruction on different sides. Yielding can also be a distinct behavior even when it follows the same spatial path. The scope is a set of relevant alternatives, without a claim of exhaustive topological enumeration.
-2. **Parallel guided diffusion and maneuver consistency** aim to preserve the defining spatial choice while allowing the learned planner to adapt timing and motion to surrounding traffic.
-3. **Contingent barrier shielding and selection** assess each proposal under its associated interaction forecast and uncertainty, favoring nominal driving when it remains appropriate. The shield mitigates risk without offering a formal safety guarantee.
+A restored candidate that is repeatedly rejected points to a downstream decision problem. A selected bypass that never clears the obstacle exposes an execution problem. An absent geometric route points to a proposal problem. These cases bound how much failure can be attributed to denoising.
 
-The proposed contribution lies in connecting maneuver preservation to the learned planner's freedom to adapt its motion. Its value depends on whether conditioning improves on executing the same geometric alternatives directly.
+## 6. Method
 
-## Empirical contribution and standards of evidence
+1. **Homotopy-guided exploration** uses road and obstacle geometry to propose distinct ways around a blockage. The defining property is the side on which a trajectory passes a relevant obstacle. Waiting and proceeding can share a spatial path. The method makes no claim to enumerate all homotopy classes.
+2. **Parallel diffusion with passing-side consistency** conditions the frozen planner on those alternatives. When denoising erases a proposed bypass, a targeted correction aims to restore its spatial identity while retaining the learned longitudinal motion.
+3. **CBF shielding and selection** assess candidate trajectories against road boundaries and nearby traffic, correct local violations, and decide whether to depart from the nominal plan. A candidate can lose its defining maneuver during correction, so coverage is measured again after shielding. The contribution of branch-specific traffic forecasts is a separate empirical question. The shield offers no unconditional safety guarantee.
 
-**Generalization is the primary test.** Use interPlan to assess closed-loop performance under unfamiliar obstructions, pedestrian interactions, and lane changes in traffic. Report both overall and task-specific outcomes. Use nuPlan Val14 to assess ordinary driving and reactive Test14-hard to assess difficult interactions. Judge preservation against explicit tolerances for safety, progress, and comfort. Similar aggregate scores can conceal a loss on any one of them.
+## 7. Validation
 
-**Attribution requires controlled comparisons.** Compare random sampling, simple geometric alternatives, direct corridor execution, and corridor-conditioned diffusion under comparable budgets. Isolate shielding and account for differences in forecasts and selection before attributing gains to diffusion. Compare with published planners under compatible evaluation protocols. Assess uncertainty across independent source scenes or logs and reserve unseen cases for generalization claims.
+| Question | Comparison | Evidence |
+|---|---|---|
+| How competitive is the complete planner? | Published planners under compatible evaluation protocols, including a strong rule-based planner and a diffusion-based alternative | Closed-loop task completion, benchmark score, safety metrics, comfort, progress, and latency |
+| Does explicit structure help beyond more sampling? | The same frozen checkpoint with native guidance, random sampling, and structured proposals | Feasible maneuver coverage and execution at comparable inference cost |
+| Does the learned prior add value beyond geometry? | Direct corridor execution, simple offsets, and guided diffusion with shared forecast inputs and identical downstream rules | Paired changes in completed maneuvers, comfort, and safety |
+| Does preserving a passing side matter? | Identical guided proposals with and without consistency correction | Recovery of lost alternatives and changes in closed-loop outcomes |
+| What does the shield contribute? | Hold risk evaluation and selection fixed while toggling trajectory correction, then vary forecast sharing separately | Violations avoided, viable alternatives lost, interventions, and comfort |
 
-**The decisive question** is whether HCD helps a frozen planner discover, retain, and execute a needed maneuver while preserving ordinary driving. A gain from geometry alone supports structured exploration. A further gain from conditioning supports the role of diffusion. Evidence that preserving a lost maneuver changes the driving outcome supports the causal explanation. Each claim stands on its own evidence.
+Use interPlan as the primary test of unfamiliar maneuvers. Report the benchmark aggregate alongside task-specific results and sensitivity to repeated variants of the same source recording. Use nuPlan to quantify ordinary driving and difficult interactions under reactive and non-reactive traffic. Identify overlap across splits and distinguish development scenes from unseen recordings. Separate reproduced results from published reference numbers.
+
+## 8. Scientific contribution
+
+The intended contribution is an account of **when a frozen planner loses a useful maneuver and when preserving it changes driving behavior**. HCD connects that question to a training-free intervention that separates spatial exploration, learned motion generation, and local safety correction.
+
+Evidence for directional asymmetry supports a characterization of the studied planner. Evidence that preserving a passing side recovers feasible candidates supports a generation claim. A closed-loop benefit requires those candidates to change what the vehicle successfully executes. Where a simpler geometric alternative works as well or better, the result defines the limits of learned conditioning.

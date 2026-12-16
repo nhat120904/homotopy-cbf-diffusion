@@ -148,10 +148,15 @@ def build_planner_by_name(name: str, ckpt_dir: Path, device: str = "cpu") -> Any
         "hcd_no_cbf",
         "hcd_no_homotopy",
         "hcd_no_hcdp",
+        "hcd_no_deadlock",
+        "hcd_with_deadlock",
         "hcd_full",
+        "hcd_shared_nbr",
         "dp_high_noise_cbf",
         "dp_pdm_offset_cbf",
         "dp_corridor_direct_cbf",
+        "dp_random_k4_cbf",
+        "dp_random_k16_cbf",
     ):
         return build_hcd_planner(ckpt_dir=ckpt_dir, variant=name, device=device)
     raise ValueError(f"Unknown planner name: {name}")

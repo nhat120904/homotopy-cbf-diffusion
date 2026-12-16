@@ -9,12 +9,13 @@ import torch
 from shapely.geometry import box as shp_box
 
 from diffusion_planner.model.diffusion_utils import dpm_solver_pytorch as dpm
+from hcd.diffusion.hcd_planner import HCDConfig, _match_realized_corridor, build_hcd_planner
 from hcd.diffusion.homotopy_sampler import (
     _HomotopyGuidedDiTWrapper,
     _lateral_only_homotopy_project,
     check_homotopy_consistency,
 )
-from hcd.homotopy.corridors import DrivableAreaCache, _frenet_project
+from hcd.homotopy.corridors import DrivableAreaCache, HomotopyCorridor, _frenet_project
 from hcd.safety.contingent_cbf import (
     CBFConfig,
     SceneObstacles,
@@ -314,3 +315,82 @@ def test_curvature_aware_dac_margin_protects_lane_change_without_choking_straigh
     )
     assert dac_curve > 0.0 or min_cl_curve < cfg.trigger_margin_m
     assert len(act_curve) > 0
+
+
+def test_no_deadlock_only_changes_stall_trigger(monkeypatch):
+    from dataclasses import replace
+    from itertools import product
+    from pathlib import Path
+    import hcd.diffusion.hcd_planner as hp
+    from hcd.eval.interplan_runner import build_planner_by_name
+
+    monkeypatch.setattr(hp, "Config", lambda *a, **k: SimpleNamespace(device="cpu"))
+    monkeypatch.setattr(hp.DiffusionPlanner, "__init__", lambda self, *a, **k: None)
+    assert HCDConfig().enable_deadlock_trigger is False
+    full = build_planner_by_name("hcd_full", Path("/tmp"))
+    off = build_planner_by_name("hcd_no_deadlock", Path("/tmp"))
+    with_dl = build_planner_by_name("hcd_with_deadlock", Path("/tmp"))
+    assert full.cbf_cfg == off.cbf_cfg == with_dl.cbf_cfg
+    assert not full.hcd_cfg.enable_deadlock_trigger
+    assert not off.hcd_cfg.enable_deadlock_trigger
+    assert with_dl.hcd_cfg.enable_deadlock_trigger
+    assert off.hcd_cfg == replace(full.hcd_cfg, mode_variant="hcd_no_deadlock")
+    assert with_dl.hcd_cfg == replace(
+        full.hcd_cfg, mode_variant="hcd_with_deadlock", enable_deadlock_trigger=True
+    )
+    for flags in product((False, True), repeat=4):
+        assert full.hcd_cfg.triggers_selection(*flags) == any(flags[:3])
+        assert off.hcd_cfg.triggers_selection(*flags) == any(flags[:3])
+        assert with_dl.hcd_cfg.triggers_selection(*flags) == any(flags)
+
+
+def test_validation_ablation_configs_and_realized_corridor_matching(monkeypatch):
+    """Verify A1 defaults stay untouched and random-K / shared-neighbor variants have expected configs."""
+    cfg_default = HCDConfig()
+    assert cfg_default.share_nominal_neighbors is False
+    assert cfg_default.random_k_samples is None
+
+    from pathlib import Path
+    import hcd.diffusion.hcd_planner as hp_mod
+
+    monkeypatch.setattr(hp_mod, "Config", lambda *a, **k: SimpleNamespace(device="cpu"))
+    monkeypatch.setattr(hp_mod.DiffusionPlanner, "__init__", lambda self, *a, **k: None)
+    dummy_ckpt = Path("/tmp")
+    shared = build_hcd_planner(dummy_ckpt, variant="hcd_shared_nbr")
+    rand4 = build_hcd_planner(dummy_ckpt, variant="dp_random_k4_cbf")
+    rand16 = build_hcd_planner(dummy_ckpt, variant="dp_random_k16_cbf")
+
+    assert shared.hcd_cfg.enable_homotopy is True
+    assert shared.hcd_cfg.enable_hcdp is True
+    assert shared.hcd_cfg.share_nominal_neighbors is True
+    assert shared.hcd_cfg.random_k_samples is None
+
+    for planner, k_exp in ((rand4, 4), (rand16, 16)):
+        assert planner.hcd_cfg.random_k_samples == k_exp
+        assert planner.hcd_cfg.enable_homotopy is False
+        assert planner.hcd_cfg.enable_hcdp is False
+        assert planner.hcd_cfg.enable_cbf is True
+        assert planner.hcd_cfg.warm_start_alpha == 0.0
+
+    # Shared nominal neighbors yields exact zero cross-branch ensemble dispersion
+    nbr0 = np.random.default_rng(0).normal(size=(4, 5, 40, 2))
+    nbr_shared = np.repeat(nbr0[:1], 4, axis=0)
+    nbr_ens_std = np.sqrt(np.sum(np.var(nbr_shared, axis=0), axis=-1))
+    assert float(np.max(nbr_ens_std)) == 0.0
+
+    # Permutation-invariant realized corridor matching
+    c0_ref = _make_straight_traj(speed=6.0, y_const=0.0)
+    c_left_ref = _make_straight_traj(speed=6.0, y_const=3.5)
+    c_right_ref = _make_straight_traj(speed=6.0, y_const=-3.5)
+    corridors = [
+        HomotopyCorridor("nominal", c0_ref, c0_ref[:, :2], 0.0, is_goal_connected=False, lane_shift_dir=0, valid=True),
+        HomotopyCorridor("yield_keep", c0_ref, c0_ref[:, :2], 1.4, is_goal_connected=False, lane_shift_dir=0, valid=True),
+        HomotopyCorridor("left_corridor", c_left_ref, c_left_ref[:, :2], 3.2, is_goal_connected=True, lane_shift_dir=1, valid=True),
+        HomotopyCorridor("right_corridor", c_right_ref, c_right_ref[:, :2], 3.2, is_goal_connected=True, lane_shift_dir=-1, valid=False),
+    ]
+    # Lane-keeping stays nominal
+    assert _match_realized_corridor(_make_straight_traj(speed=6.0, y_const=0.2), corridors) is corridors[0]
+    # Moving into left lane matches valid left goal-connected corridor
+    assert _match_realized_corridor(_make_straight_traj(speed=6.0, y_const=3.0), corridors) is corridors[2]
+    # Moving toward an INVALID right corridor never assigns invalid corridor metadata
+    assert _match_realized_corridor(_make_straight_traj(speed=6.0, y_const=-3.4), corridors) is corridors[0]

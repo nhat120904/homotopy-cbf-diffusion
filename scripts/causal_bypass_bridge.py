@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import os
 import tempfile
 from pathlib import Path
@@ -15,9 +14,10 @@ import numpy as np
 import pandas as pd
 import torch
 from hydra.utils import instantiate
+from interplan.planning.script.builders.benchmark_metric_builder import build_metrics_engines
 from nuplan.common.utils.distributed_scenario_filter import DistributedMode, DistributedScenarioFilter
 from nuplan.planning.simulation.callback.multi_callback import MultiCallback
-from nuplan.planning.simulation.runner.simulations_runner import SimulationRunner
+from nuplan.planning.simulation.planner.abstract_planner import PlannerInitialization
 from nuplan.planning.simulation.simulation import Simulation
 from nuplan.planning.simulation.simulation_setup import SimulationSetup
 from nuplan.planning.utils.multithreading.worker_sequential import Sequential
@@ -28,7 +28,7 @@ from hcd.eval import interplan_runner as runner
 from hcd.homotopy.corridors import _frenet_project
 from scripts import probe_checks_123 as check
 
-RESCUED_SCENARIOS = [
+RESCUED_LATERAL = [
     "2d62c3139aa95007-s6",
     "2d62c3139aa95007-s7",
     "5016a2a4ad1350d6-s0",
@@ -37,6 +37,9 @@ RESCUED_SCENARIOS = [
     "71f182558ee95100-s5",
     "6dd2064204c654b7-s0",
     "2d62c3139aa95007-s1",
+]
+
+RESCUED_PED_YIELD = [
     "71f182558ee95100-s7",
 ]
 
@@ -72,17 +75,96 @@ def _frenet_summary(traj_xy: np.ndarray, cl_xy: np.ndarray, h: int = 60) -> Tupl
     return s, d, float(d[min(39, n - 1)]), float(d[int(np.argmax(np.abs(d)))])
 
 
+def _full_xy_homotopy_project(
+    pred_xy_ego: np.ndarray,
+    ref_xy_ego: np.ndarray,
+    lane_cl_ego: np.ndarray,
+    rho_lat: float,
+) -> np.ndarray:
+    """Counterfactual full-XY HCDP: blends BOTH x and y toward ref_xy_ego (overwrites DiT longitudinal s(t))."""
+    del lane_cl_ego
+    T = pred_xy_ego.shape[0]
+    if T == 0:
+        return np.zeros((0, 4), dtype=np.float64)
+    w = float(rho_lat)
+    xy_new = w * pred_xy_ego[:, :2] + (1.0 - w) * ref_xy_ego[:T, :2]
+    ext = np.vstack([np.zeros((1, 2), dtype=np.float64), xy_new])
+    dxy = np.diff(ext, axis=0)
+    dn = np.hypot(dxy[:, 0], dxy[:, 1])
+    cs = np.zeros((T, 2), dtype=np.float64)
+    lc, ls = 1.0, 0.0
+    for i in range(T):
+        if dn[i] > 2e-2:
+            lc = float(dxy[i, 0] / dn[i])
+            ls = float(dxy[i, 1] / dn[i])
+        cs[i, 0] = lc
+        cs[i, 1] = ls
+    return np.concatenate([xy_new, cs], axis=-1)
+
+
+def _eval_sim_metrics(sim: Simulation, sc: Any, eng: Any) -> Dict[str, float]:
+    mres = eng.compute_metric_results(history=sim.history, scenario=sc)
+    scores: Dict[str, float] = {}
+    for mname, slist in mres.items():
+        for st in slist or []:
+            if getattr(st, "metric_score", None) is not None:
+                scores[mname] = float(st.metric_score)
+                break
+    total = runner.compute_interplan_score(sc.scenario_type, scores)
+    sort_val = np.nan
+    for k in ("ego_sorts_construction_zone", "ego_sorts_stopped_vehicle", "ego_sorts_jaywalking_pedestrian"):
+        if k in scores:
+            sort_val = float(scores[k])
+            break
+    return {
+        "score": float(total),
+        "coll": float(scores.get("no_ego_at_fault_collisions", np.nan)),
+        "dac": float(scores.get("drivable_area_compliance", np.nan)),
+        "comf": float(scores.get("ego_is_comfortable", np.nan)),
+        "prog": float(scores.get("ego_progress_along_expert_route", scores.get("ego_is_making_progress", np.nan))),
+        "sort": float(sort_val),
+    }
+
+
+def _run_sim(sc: Any, cfg: Any, planner: Any) -> Simulation:
+    runner._seed_simulation(SIMULATION_SEED)
+    setup = SimulationSetup(
+        time_controller=instantiate(cfg.simulation_time_controller, scenario=sc),
+        observations=instantiate(cfg.observation, scenario=sc),
+        ego_controller=instantiate(cfg.ego_controller, scenario=sc),
+        scenario=sc,
+    )
+    sim = Simulation(
+        simulation_setup=setup,
+        callback=MultiCallback([]),
+        simulation_history_buffer_duration=cfg.simulation_history_buffer_duration,
+    )
+    sim.initialize()
+    planner.initialize(
+        PlannerInitialization(
+            route_roadblock_ids=sc.get_route_roadblock_ids(),
+            mission_goal=sc.get_mission_goal(),
+            map_api=sc.map_api,
+        )
+    )
+    while sim.is_simulation_running():
+        pi = sim.get_planner_input()
+        sim.propagate(planner.compute_planner_trajectory(pi))
+    return sim
+
+
 def _run_one_scenario(
     sc_name: str,
     sc: Any,
     cfg: Any,
+    eng: Any,
     ckpt_dir: Path,
     role: str,
 ) -> Dict[str, Any]:
     obs_map = {"c": "CAUTIOUS", "m": "MIXED", "a": "ASSERTIVE"}
     cfg.observation["IDM_agents_behavior"] = obs_map[sc.modification["observation"]] if "observation" in sc.modification else "MIXED"
 
-    # 1. Roll out hcd_no_hcdp first to verify bit-identical pre-t* trajectory hashes
+    # 1. Roll out hcd_no_hcdp to collect pre-t* trajectory hashes
     no_hcdp_planner = runner.build_planner_by_name("hcd_no_hcdp", ckpt_dir=ckpt_dir, device="cpu")
     runner._seed_simulation(SIMULATION_SEED)
     setup_nh = SimulationSetup(
@@ -96,14 +178,7 @@ def _run_one_scenario(
         callback=MultiCallback([]),
         simulation_history_buffer_duration=cfg.simulation_history_buffer_duration,
     )
-    nh_poses: Dict[int, str] = {}
-
-    orig_samp = hp_mod.sample_homotopy_parallel_diffusion
-    orig_wrapper_cls = hs_mod._HomotopyGuidedDiTWrapper
-
     sim_nh.initialize()
-    from nuplan.planning.simulation.planner.abstract_planner import PlannerInitialization
-
     no_hcdp_planner.initialize(
         PlannerInitialization(
             route_roadblock_ids=sc.get_route_roadblock_ids(),
@@ -111,16 +186,18 @@ def _run_one_scenario(
             map_api=sc.map_api,
         )
     )
+    nh_poses: Dict[int, str] = {}
     tick_nh = 0
     while sim_nh.is_simulation_running():
         pi = sim_nh.get_planner_input()
         ego_s, _ = pi.history.current_state
         nh_poses[tick_nh] = _pose_digest(ego_s)
-        traj = no_hcdp_planner.compute_planner_trajectory(pi)
-        sim_nh.propagate(traj)
+        sim_nh.propagate(no_hcdp_planner.compute_planner_trajectory(pi))
         tick_nh += 1
 
-    # 2. Roll out hcd_full and capture first HCDP trigger tick t*
+    # 2. Roll out hcd_full and capture first HCDP trigger tick t* + matched 2.0m Step-9 probe
+    orig_samp = hp_mod.sample_homotopy_parallel_diffusion
+    orig_wrapper_cls = hs_mod._HomotopyGuidedDiTWrapper
     full_planner = runner.build_planner_by_name("hcd_full", ckpt_dir=ckpt_dir, device="cpu")
     runner._seed_simulation(SIMULATION_SEED)
     setup_full = SimulationSetup(
@@ -142,6 +219,7 @@ def _run_one_scenario(
         "first_div_tick": None,
         "hcdp_ticks_total": 0,
         "t_star_selected_mode": None,
+        "t_star_sup_active": None,
     }
     tick_trace: Dict[str, Any] = {}
 
@@ -157,7 +235,6 @@ def _run_one_scenario(
                 tick_trace["last_guided_t"] = t_scalar
                 return out
 
-            # t < t_off: run unguided DiT first to capture raw prediction, then let HCDP run
             raw_dit = self.dit(x, t, **kwargs)
             K, P, D = raw_dit.shape
             raw_4 = raw_dit.reshape(K, P, D // 4, 4)
@@ -165,7 +242,12 @@ def _run_one_scenario(
             tick_trace["raw_step10_ego"] = raw_phys
 
             prev_cnt = int(self.hcdp_triggered_count)
-            with patch.object(self, "dit", lambda _x, _t, **_kw: raw_dit):
+
+            class _CachedDiT(torch.nn.Module):
+                def forward(self_mod, _x: torch.Tensor, _t: torch.Tensor, **_kw: Any) -> torch.Tensor:
+                    return raw_dit
+
+            with patch.object(self, "dit", _CachedDiT()):
                 out = super().forward(x, t, **kwargs)
             post_4 = out.reshape(K, P, D // 4, 4)
             post_phys = self.state_normalizer.inverse(post_4)[:, 0, 1:, :].detach().cpu().numpy().astype(np.float64)
@@ -187,7 +269,6 @@ def _run_one_scenario(
         if capture_state["t_star"] is None and cnt > 0:
             corrs = kw["corridors"]
             tr_branches = list(tick_trace.get("triggered_branches", []))
-            # Prefer triggered bypass branch (k>=2) if present, else first triggered branch
             sel_k = next((k for k in tr_branches if k >= 2), tr_branches[0])
             c_trig = corrs[sel_k]
             cl = corrs[0].centerline_ego
@@ -210,20 +291,18 @@ def _run_one_scenario(
             cons_hcdp10 = hs_mod.check_homotopy_consistency(hcdp10_xy, ref_xy, nom_raw, obs_xyr, ped_xy_ego=ped_xy)
 
             denom = float(d_ref @ d_ref)
-            d_tgt_raw = np.interp(s_raw, np.maximum.accumulate(s_ref), d_ref)
             d_tgt_g9 = np.interp(s_g9, np.maximum.accumulate(s_ref), d_ref)
+            d_tgt_raw = np.interp(s_raw, np.maximum.accumulate(s_ref), d_ref)
+            d_tgt_hcdp = np.interp(s_hcdp, np.maximum.accumulate(s_ref), d_ref)
             rho_g9 = float(np.clip((d_g9 @ d_tgt_g9) / (float(d_tgt_g9 @ d_tgt_g9) + 1e-6), -1.0, 2.0)) if denom > 1.0 else np.nan
             rho_raw10 = float(np.clip((d_raw @ d_tgt_raw) / (float(d_tgt_raw @ d_tgt_raw) + 1e-6), -1.0, 2.0)) if denom > 1.0 else np.nan
-            d_tgt_hcdp = np.interp(s_hcdp, np.maximum.accumulate(s_ref), d_ref)
             rho_hcdp10 = float(np.clip((d_hcdp @ d_tgt_hcdp) / (float(d_tgt_hcdp @ d_tgt_hcdp) + 1e-6), -1.0, 2.0)) if denom > 1.0 else np.nan
 
-            # Longitudinal preservation between Step-10 raw DiT and Step-10 HCDP
             s_rms_diff = float(np.sqrt(np.mean((s_hcdp - s_raw) ** 2)))
             s_max_diff = float(np.max(np.abs(s_hcdp - s_raw)))
             x_rms_diff = float(np.sqrt(np.mean((hcdp10_xy[:60, 0] - raw10_xy[:60, 0]) ** 2)))
             s_corr = float(np.corrcoef(s_raw, s_hcdp)[0, 1]) if np.std(s_raw) > 1e-6 and np.std(s_hcdp) > 1e-6 else 1.0
 
-            # Measure exact matched 2.0m Step-9 directional responsiveness on this same live state & noise!
             dec = getattr(kw["decoder"], "decoder", kw["decoder"])
             sample_kw_probe = {
                 "decoder": dec,
@@ -300,6 +379,15 @@ def _run_one_scenario(
             sim_full.propagate(traj)
             tick_f += 1
 
+    # 3. Counterfactual arm: full-XY HCDP (overwrites DiT longitudinal s(t) when bypass triggers)
+    xy_row: Dict[str, float] = {}
+    if role == "rescued_lateral":
+        xy_planner = runner.build_planner_by_name("hcd_full", ckpt_dir=ckpt_dir, device="cpu")
+        with patch.object(hs_mod, "_lateral_only_homotopy_project", _full_xy_homotopy_project):
+            sim_xy = _run_sim(sc, cfg, xy_planner)
+        m_xy = _eval_sim_metrics(sim_xy, sc, eng)
+        xy_row = {f"{k}_xy_proj": v for k, v in m_xy.items()}
+
     out_row: Dict[str, Any] = {
         "scenario_name": sc_name,
         "scenario_type": sc.scenario_type,
@@ -313,6 +401,7 @@ def _run_one_scenario(
     }
     if "probe" in capture_state:
         out_row.update(capture_state["probe"])
+    out_row.update(xy_row)
     return out_row
 
 
@@ -331,7 +420,12 @@ def main() -> None:
     data_root = args.workspace / "dataset/interplan_db"
     maps_root = args.workspace / "dataset/maps/nuplan-maps-v1.0"
 
-    targets = [(n, "rescued") for n in RESCUED_SCENARIOS] + [(n, "neg_control") for n in NEGATIVE_CONTROLS]
+    targets = (
+        [(n, "rescued_lateral") for n in RESCUED_LATERAL]
+        + [(n, "rescued_ped_yield") for n in RESCUED_PED_YIELD]
+        + [(n, "neg_control") for n in NEGATIVE_CONTROLS]
+    )
+    target_names = [n for n, _ in targets]
     rows: List[Dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="hcd_bridge_") as td:
         cfg = runner.compose_interplan_cfg(data_root, maps_root, Path(td) / "ip", scenario_filter="interplan10")
@@ -344,13 +438,19 @@ def main() -> None:
             timeout_seconds=cfg.distributed_timeout_seconds,
             distributed_mode=DistributedMode[cfg.distributed_mode],
         )
-        sc_map = {sc.scenario_name: sc for sc in sf.get_scenarios()}
+        all_scs = sf.get_scenarios()
+        sc_map = {sc.scenario_name: sc for sc in all_scs}
+        sel_scs = [sc_map[n] for n in target_names]
+        engines = build_metrics_engines(cfg=cfg, scenarios=sel_scs)
         for sc_name, role in targets:
-            row = _run_one_scenario(sc_name, sc_map[sc_name], cfg, ckpt_dir, role)
+            sc = sc_map[sc_name]
+            row = _run_one_scenario(sc_name, sc, cfg, engines[sc.scenario_type], ckpt_dir, role)
             rows.append(row)
-            print(f"[{role:11s}] {sc_name:24s} | t*={str(row.get('t_star')):>3s} | k={str(row.get('branch_k')):>2s} | div_pre={row['diverged_before_hcdp']} | sel={row.get('t_star_selected_mode')}", flush=True)
+            print(
+                f"[{role:16s}] {sc_name:24s} | t*={str(row.get('t_star')):>3s} | k={str(row.get('branch_k')):>2s} | div_pre={row['diverged_before_hcdp']} | xy_proj={row.get('score_xy_proj', float('nan')):.2f}",
+                flush=True,
+            )
 
-    # Attach exact closed-loop outcomes from interPlan-80 CSVs
     full_df = pd.read_csv("outputs/validation_interplan80/interplan_hcd_full.csv").set_index("scenario_name")
     noh_df = pd.read_csv("outputs/hcdp_ablation/interplan_hcd_no_hcdp.csv").set_index("scenario_name")
     sh_df = pd.read_csv("outputs/validation_interplan80/interplan_hcd_shared_nbr.csv").set_index("scenario_name")
@@ -376,25 +476,29 @@ def main() -> None:
     df["src_token"] = df["scenario_name"].str.split("-").str[0]
     df.to_csv(args.out_dir / "summary.csv", index=False)
 
-    resc = df[df["role"] == "rescued"].copy()
+    lat = df[df["role"] == "rescued_lateral"].copy()
+    ped = df[df["role"] == "rescued_ped_yield"].copy()
     ctrl = df[df["role"] == "neg_control"].copy()
 
     lines = [
         "# Causal Bridge: Asymmetric Step-9 Responsiveness -> Lateral Collapse -> Closed-Loop Rescue",
         "",
-        f"- **Rescued scenarios (`seed=42`):** {len(resc)} scenarios across **{resc['src_token'].nunique()} independent source tokens** (`{sorted(resc['src_token'].unique())}`)",
-        f"- **Bit-identical before first HCDP trigger:** {int((resc['diverged_before_hcdp'] == 0).sum())}/{len(resc)} rescued, {int((ctrl['diverged_before_hcdp'] == 0).sum())}/{len(ctrl)} negative controls",
+        f"- **8 Lateral Bypass Rescues (`seed=42`):** across **{lat['src_token'].nunique()} independent source tokens** (`{sorted(lat['src_token'].unique())}`)",
+        f"- **Bit-identical before first HCDP trigger:** lat `{int((lat['diverged_before_hcdp'] == 0).sum())}/{len(lat)}`, ped `{int((ped['diverged_before_hcdp'] == 0).sum())}/{len(ped)}`, ctrl `{int((ctrl['diverged_before_hcdp'] == 0).sum())}/{len(ctrl)}`",
         "",
-        "## Aggregate at First HCDP Trigger Tick `t*` (9 Rescued Scenarios)",
+        "## 8 Lateral Static-Obstacle Bypass Rescues: 4-Link Summary",
         "",
-        f"- **Matched ±2.0 m Step-9 retention (`eta_par_fin`):** lon_fwd med `{resc['eta_step9_lon_fwd'].median()*100:.2f}%`, lon_back med `{resc['eta_step9_lon_back'].median()*100:.2f}%`, lat_left med `{resc['eta_step9_lat_left'].median()*100:.2f}%`, lat_right med `{resc['eta_step9_lat_right'].median()*100:.2f}%`",
-        f"- **Triggered branch lateral retention & consistency (`t*`):**",
-        f"  - Step-9 Guided: `cons={int(resc['cons_guided9'].sum())}/{len(resc)}`, median `|d_max|={resc['dmax_guided9'].abs().median():.2f} m`, `rho={resc['rho_guided9'].median():.3f}`",
-        f"  - Step-10 Raw DiT (`hcd_no_hcdp`): `cons={int(resc['cons_raw10'].sum())}/{len(resc)}`, median `|d_max|={resc['dmax_raw10'].abs().median():.2f} m`, `rho={resc['rho_raw10'].median():.3f}`",
-        f"  - Step-10 HCDP (`hcd_full`): `cons={int(resc['cons_hcdp10'].sum())}/{len(resc)}`, median `|d_max|={resc['dmax_hcdp10'].abs().median():.2f} m`, `rho={resc['rho_hcdp10'].median():.3f}`",
-        f"- **Longitudinal profile preservation (Step-10 HCDP vs Raw DiT):** `s_rms_diff` med `{resc['s_rms_diff_hcdp_vs_raw'].median():.3f} m`, `s_corr` med `{resc['s_corr_hcdp_vs_raw'].median():.5f}`",
-        f"- **Selected branch at `t*`:** `selected_mode == branch_k` in `{int((resc['t_star_selected_mode'] == resc['branch_k']).sum())}/{len(resc)}`",
-        f"- **Closed-loop score (9 rescued):** `no_hcdp={resc['score_no_hcdp'].mean():.2f}` -> `hcd_full={resc['score_full'].mean():.2f}` (`shared={resc['score_shared'].mean():.2f}`, `direct={resc['score_direct'].mean():.2f}`)",
+        f"- **Link 1 — Step-9 matched ±2.0 m retention (`eta_par_fin` at `t*`):** lon_fwd med `{lat['eta_step9_lon_fwd'].median()*100:.2f}%`, lon_back med `{lat['eta_step9_lon_back'].median()*100:.2f}%`, lat_left med `{lat['eta_step9_lat_left'].median()*100:.2f}%`, lat_right med `{lat['eta_step9_lat_right'].median()*100:.2f}%`",
+        "- **Link 2 — Bypass branch collapse at Step-10 & Lateral-Only HCDP restoration:**",
+        f"  - Step-9 Guided: `cons={int(lat['cons_guided9'].sum())}/{len(lat)}`, med `|d_max|={lat['dmax_guided9'].abs().median():.2f} m`, `rho={lat['rho_guided9'].median():.3f}`",
+        f"  - Step-10 Raw DiT (`hcd_no_hcdp`): `cons={int(lat['cons_raw10'].sum())}/{len(lat)}`, med `|d_max|={lat['dmax_raw10'].abs().median():.2f} m`, `rho={lat['rho_raw10'].median():.3f}`",
+        f"  - Step-10 Lateral-Only HCDP (`hcd_full`): `cons={int(lat['cons_hcdp10'].sum())}/{len(lat)}`, med `|d_max|={lat['dmax_hcdp10'].abs().median():.2f} m`, `rho={lat['rho_hcdp10'].median():.3f}`",
+        f"  - Longitudinal preservation (Raw vs Lateral-Only HCDP): `s_rms_diff` med `{lat['s_rms_diff_hcdp_vs_raw'].median():.3f} m`, `s_corr` med `{lat['s_corr_hcdp_vs_raw'].median():.5f}`",
+        "- **Link 3 & 4 — Closed-loop counterfactual scores (8 lateral rescues):**",
+        f"  - `hcd_no_hcdp` (no lateral restore): mean **`{lat['score_no_hcdp'].mean():.2f}`** (`coll={lat['coll_no_hcdp'].mean():.3f}`, `sort={lat['sort_no_hcdp'].mean():.3f}`, `comf={lat['comf_no_hcdp'].mean():.3f}`)",
+        f"  - `hcd_full` (**lateral-only HCDP**, preserves longitudinal prior): mean **`{lat['score_full'].mean():.2f}`** (`coll={lat['coll_full'].mean():.3f}`, `sort={lat['sort_full'].mean():.3f}`, `comf={lat['comf_full'].mean():.3f}`)",
+        f"  - `hcd_full_xy_proj` (**full-XY HCDP**, overwrites longitudinal `s(t)`): mean **`{lat['score_xy_proj'].mean():.2f}`** (`coll={lat['coll_xy_proj'].mean():.3f}`, `sort={lat['sort_xy_proj'].mean():.3f}`, `comf={lat['comf_xy_proj'].mean():.3f}`)",
+        f"  - `dp_corridor_direct_cbf` (raw corridor reference): mean **`{lat['score_direct'].mean():.2f}`** (`coll={lat['coll_direct'].mean():.3f}`, `sort={lat['sort_direct'].mean():.3f}`, `comf={lat['comf_direct'].mean():.3f}`)",
         "",
         "## Per-Scenario Breakdown",
         "",
@@ -402,7 +506,6 @@ def main() -> None:
             [
                 "scenario_name",
                 "role",
-                "scenario_type",
                 "t_star",
                 "branch_k",
                 "branch_mode",
@@ -417,21 +520,22 @@ def main() -> None:
                 "t_star_selected_mode",
                 "score_no_hcdp",
                 "score_full",
+                "score_xy_proj",
                 "score_direct",
             ]
         ].round(3).to_markdown(index=False),
         "",
-        "## Grouped by Independent Source Token (9 Rescued)",
+        "## Grouped by 4 Independent Source Tokens (8 Lateral Rescues)",
         "",
-        resc.groupby("src_token")[
+        lat.groupby("src_token")[
             [
                 "eta_step9_lon_fwd",
                 "eta_step9_lat_left",
-                "cons_guided9",
                 "cons_raw10",
                 "cons_hcdp10",
                 "score_no_hcdp",
                 "score_full",
+                "score_xy_proj",
                 "score_direct",
             ]
         ]

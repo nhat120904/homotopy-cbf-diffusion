@@ -4,7 +4,8 @@ and clean ablations (`dp_single_cbf`, `hcd_no_cbf`, `hcd_no_homotopy`, `hcd_full
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace as dc_replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -26,6 +27,17 @@ from hcd.homotopy.corridors import (
     DrivableAreaCache,
     HomotopyCorridor,
     extract_homotopy_corridors,
+)
+from hcd.homotopy.order_classes import (
+    OrderConfig,
+    assignment_violation,
+    class_reference,
+    forecast_agents,
+    match_diffusion_forecasts,
+    path_stations,
+    realize_order_classes,
+    retime_reference,
+    shift_profile_one_step,
 )
 from hcd.safety.contingent_cbf import (
     CBFConfig,
@@ -82,6 +94,31 @@ class HCDConfig:
     w_hysteresis: float = 1.2
     w_nominal_prior: float = 1.4
     enable_deadlock_trigger: bool = False
+    # Temporal (order) homotopy classes per spatial branch, see hcd/homotopy/order_classes.py
+    enable_order_classes: bool = False
+    w_order_viol: float = 40.0  # per metre of unmet class bound
+    w_order_dev: float = 0.3  # per metre of mean retiming away from the branch profile
+    w_order_keep: float = 1.2  # class agrees with every committed agent order
+    w_order_flip: float = 2.0  # per agent whose committed order is flipped
+    # Feed each guided branch's order-class speed profile back as its diffusion
+    # reference on the next tick (longitudinal guidance survives denoising).
+    # Ablation: each spatial branch keeps only its natural order realization
+    # (no committed-memory alternative, no explicit flip). Selector unchanged.
+    order_natural_only: bool = False
+    # Nominal-preserving Natural Order: keep Branch 0 equal to base CBF output,
+    # preserve original supervisory triggers (no evt_order), and apply Natural
+    # Order only to alternative branches (k >= 1) when selection is active.
+    order_preserve_nominal: bool = False
+    # Gate-preserving symmetric Natural Order (v4): keep original HCD gate
+    # (no evt_order, untouched Branch 0 when gate closed); when gate is active,
+    # apply Natural Order symmetrically across all K branches (0..K-1).
+    order_gate_symmetric: bool = False
+    enable_order_guidance: bool = False
+    # "reference": guide each branch toward its corridor reference retimed, at this tick,
+    # into the committed class (no feedback from earlier samples).
+    # "lagged": first version, guide toward last tick's realized profile (kept as ablation).
+    order_guidance_mode: str = "reference"
+    order_guide_min_dev_m: float = 0.3
 
     def triggers_selection(self, safety: bool, route: bool, structure: bool, deadlock: bool) -> bool:
         return safety or route or structure or (self.enable_deadlock_trigger and deadlock)
@@ -132,8 +169,12 @@ def build_hcd_planner(
     variant: str = "hcd_full",
     device: str = "cpu",
     cbf_cfg: Optional[CBFConfig] = None,
+    planner_seed: Optional[int] = None,
 ) -> Any:
-    """Build the full planner or one of its experimental controls."""
+    """Build the full planner or one of its experimental controls.
+
+    `planner_seed` overrides the diffusion noise base seed (default `HCDConfig.base_seed`).
+    """
     if variant == "dp_single_cbf":
         hcfg = HCDConfig(
             mode_variant=variant,
@@ -155,16 +196,42 @@ def build_hcd_planner(
             enable_cbf=True,
             single_mode_only=False,
         )
-    elif variant in ("hcd_full", "hcd_no_hcdp", "hcd_no_deadlock", "hcd_with_deadlock"):
+    elif variant in (
+        "hcd_full",
+        "hcd_no_hcdp",
+        "hcd_no_deadlock",
+        "hcd_with_deadlock",
+        "hcd_order",
+        "hcd_order_guided",
+        "hcd_order_guided_lagged",
+        "hcd_order_natural_only",
+        "hcd_order_nominal_preserving",
+        "hcd_order_gate_symmetric",
+    ):
         hcfg = HCDConfig(
             mode_variant=variant,
             enable_homotopy=True,
             enable_hcdp=variant != "hcd_no_hcdp",
             enable_deadlock_trigger=variant == "hcd_with_deadlock",
+            enable_order_classes=variant
+            in (
+                "hcd_order",
+                "hcd_order_guided",
+                "hcd_order_guided_lagged",
+                "hcd_order_natural_only",
+                "hcd_order_nominal_preserving",
+                "hcd_order_gate_symmetric",
+            ),
+            order_natural_only=variant
+            in ("hcd_order_natural_only", "hcd_order_nominal_preserving", "hcd_order_gate_symmetric"),
+            order_preserve_nominal=variant == "hcd_order_nominal_preserving",
+            order_gate_symmetric=variant == "hcd_order_gate_symmetric",
+            enable_order_guidance=variant in ("hcd_order_guided", "hcd_order_guided_lagged"),
+            order_guidance_mode="lagged" if variant == "hcd_order_guided_lagged" else "reference",
             enable_cbf=True,
             single_mode_only=False,
         )
-    elif variant == "hcd_shared_nbr":
+    elif variant in ("hcd_shared_nbr", "hcd_order_shared_nbr"):
         hcfg = HCDConfig(
             mode_variant=variant,
             enable_homotopy=True,
@@ -172,6 +239,7 @@ def build_hcd_planner(
             enable_cbf=True,
             single_mode_only=False,
             share_nominal_neighbors=True,
+            enable_order_classes=variant == "hcd_order_shared_nbr",
         )
     elif variant in ("dp_random_k4_cbf", "dp_random_k16_cbf"):
         k_rand = 4 if variant == "dp_random_k4_cbf" else 16
@@ -193,7 +261,7 @@ def build_hcd_planner(
             single_mode_only=False,
             high_noise_scale=1.25,
         )
-    elif variant == "dp_pdm_offset_cbf":
+    elif variant in ("dp_pdm_offset_cbf", "dp_pdm_offset_order"):
         # B1 Ablation 2: 1-sample Diffusion-Planner + PDM-style post-hoc lateral/speed offsets (+-2.8m, brake) + exact same Shield & Selector
         hcfg = HCDConfig(
             mode_variant=variant,
@@ -201,8 +269,9 @@ def build_hcd_planner(
             enable_cbf=True,
             single_mode_only=False,
             posthoc_proposal_mode="pdm_offset",
+            enable_order_classes=variant == "dp_pdm_offset_order",
         )
-    elif variant == "dp_corridor_direct_cbf":
+    elif variant in ("dp_corridor_direct_cbf", "dp_corridor_direct_order"):
         # B1 Ablation 3 (Steelman): Branch 0 = Diffusion-Planner, Branches 1..3 = raw HD-map corridor references (NO diffusion denoising!) + exact same Shield & Selector
         hcfg = HCDConfig(
             mode_variant=variant,
@@ -210,9 +279,12 @@ def build_hcd_planner(
             enable_cbf=True,
             single_mode_only=False,
             posthoc_proposal_mode="corridor_direct",
+            enable_order_classes=variant == "dp_corridor_direct_order",
         )
     else:
         raise ValueError(f"Unknown HCD variant: {variant}")
+    if planner_seed is not None:
+        hcfg = dc_replace(hcfg, base_seed=int(planner_seed))
 
     scfg = cbf_cfg if cbf_cfg is not None else CBFConfig()
 
@@ -227,6 +299,9 @@ def build_hcd_planner(
             self._step_idx: int = 0
             self._stall_steps: int = 0
             self._supervisory_hold: int = 0
+            self.order_cfg = OrderConfig(horizon_steps=cbf_cfg.horizon_steps, dt=cbf_cfg.dt)
+            self._order_memory: Dict[str, str] = {}
+            self._order_guide: Dict[int, np.ndarray] = {}
             self.diagnostics: List[Dict[str, float]] = []
 
         def name(self) -> str:
@@ -238,6 +313,8 @@ def build_hcd_planner(
             self._step_idx = 0
             self._stall_steps = 0
             self._supervisory_hold = 0
+            self._order_memory = {}
+            self._order_guide = {}
             self.diagnostics.clear()
             if not self._weights_loaded:
                 super().initialize(initialization)
@@ -254,6 +331,8 @@ def build_hcd_planner(
             return {f"diag_{k}": float(np.mean([d[k] for d in self.diagnostics])) for k in keys}
 
         def compute_planner_trajectory(self, current_input):
+            t_plan0 = time.perf_counter()
+            guide_dev: Dict[int, float] = {}  # branch -> metres its guidance reference was retimed
             ego_state = current_input.history.ego_states[-1]
             ego_pose = (
                 float(ego_state.rear_axle.x),
@@ -348,11 +427,41 @@ def build_hcd_planner(
                         if obstacles.dyn_init_xy.shape[0] > 0 and np.any(obstacles.dyn_is_ped)
                         else None
                     )
+                    sampler_corridors = corridors
+                    lagged = self.hcd_cfg.order_guidance_mode == "lagged"
+                    if self.hcd_cfg.enable_order_guidance and not lagged:
+                        sampler_corridors = list(corridors)
+                        order_agents = forecast_agents(
+                            tracked_objects, ego_pose, self.order_cfg, current_input.history.observations
+                        )
+                        v0_g = float(ego_state.dynamic_car_state.speed)
+                        for gk, c_g in enumerate(corridors):
+                            if c_g.guidance_strength <= 0.0:
+                                continue
+                            g_real = class_reference(
+                                c_g.reference_ego,
+                                order_agents,
+                                v0_g,
+                                self.order_cfg,
+                                memory=self._order_memory,
+                                speed_limit=c_g.speed_limit,
+                            )
+                            if g_real.deviation > 1e-6:
+                                sampler_corridors[gk] = dc_replace(c_g, reference_ego=g_real.traj)
+                                guide_dev[gk] = g_real.deviation
+                    if self.hcd_cfg.enable_order_guidance and lagged and self._order_guide:
+                        sampler_corridors = list(corridors)
+                        for gk, prof in self._order_guide.items():
+                            if gk < len(corridors) and corridors[gk].guidance_strength > 0.0:
+                                sampler_corridors[gk] = dc_replace(
+                                    corridors[gk],
+                                    reference_ego=retime_reference(corridors[gk].reference_ego, prof),
+                                )
                     ego_trajs, nbr_trajs, hcdp_triggers = sample_homotopy_parallel_diffusion(
                         decoder=self._planner.decoder,
                         encoder_outputs=enc_out,
                         norm_inputs=norm_inputs,
-                        corridors=corridors,
+                        corridors=sampler_corridors,
                         obstacle_xyr_ego=obstacles.static_disks,
                         ped_xy_ego=ped_xy,
                         t_off=self.hcd_cfg.t_off,
@@ -382,12 +491,10 @@ def build_hcd_planner(
             else:
                 nbr_ens_std = None
 
-            # Apply Contingent CBF-QP Shield per Branch
-            results: List[CBFShieldResult] = []
-            for k in range(K):
+            def _shield(traj: np.ndarray, k: int) -> CBFShieldResult:
                 if self.hcd_cfg.enable_cbf:
                     res = shield_trajectory_cbf_qp(
-                        traj_ego=ego_trajs[k],
+                        traj_ego=traj,
                         ego_state=ego_state,
                         obstacles=obstacles,
                         drivable_cache=self._drivable_cache,
@@ -415,10 +522,10 @@ def build_hcd_planner(
                         nbr_trajs[k], nbr_valid, nbr_lw, H, self.cbf_cfg.vehicle_dyn_margin_m
                     )
                     st_v, dy_v, dac_v, min_cl, min_dcl, _ = _evaluate_barriers(
-                        ego_trajs[k], ego_pose, obstacles, dnbr, self._drivable_cache, self.cbf_cfg, cidx
+                        traj, ego_pose, obstacles, dnbr, self._drivable_cache, self.cbf_cfg, cidx
                     )
                     res = CBFShieldResult(
-                        trajectory_ego=ego_trajs[k].copy(),
+                        trajectory_ego=traj.copy(),
                         intervened=False,
                         intervention_l2=0.0,
                         max_static_viol=st_v,
@@ -429,7 +536,82 @@ def build_hcd_planner(
                         braking_applied=0.0,
                         lat_shift_max=0.0,
                     )
-                results.append(res)
+                return res
+
+            # Apply Contingent CBF-QP Shield per Branch
+            results: List[CBFShieldResult] = [_shield(ego_trajs[k], k) for k in range(K)]
+            cand_k: List[int] = list(range(K))
+            cand_info: List[Any] = [None] * K
+            n_shield_calls = K
+            # Diagnostic only: order violation of each candidate after re-shielding.
+            cand_post_viol: List[float] = [0.0] * K
+
+            def _apply_order_realization(start_k: int) -> None:
+                nonlocal results, cand_k, cand_info, cand_post_viol, n_shield_calls
+                v0_now = float(ego_state.dynamic_car_state.speed)
+                agents = forecast_agents(
+                    tracked_objects, ego_pose, self.order_cfg, current_input.history.observations
+                )
+                nbr_now = np.where(nbr_valid[:, None], nbr_past[:, :2], 1e6)
+                base_results = results
+                natural_only = self.hcd_cfg.order_natural_only
+                real_cfg = dc_replace(self.order_cfg, max_flip_agents=0) if natural_only else self.order_cfg
+                if start_k == 0:
+                    results, cand_k, cand_info, cand_post_viol = [], [], [], []
+                else:
+                    results = list(base_results[:start_k])
+                    cand_k = list(range(start_k))
+                    cand_info = [None] * start_k
+                    cand_post_viol = [0.0] * start_k
+                for k in range(start_k, K):
+                    c_k = corridors[0] if self.hcd_cfg.random_k_samples is not None else corridors[k]
+                    base = base_results[k]
+                    dmatch = match_diffusion_forecasts(agents, nbr_now, nbr_trajs[k], self.order_cfg)
+                    reals = realize_order_classes(
+                        base.trajectory_ego,
+                        agents,
+                        v0_now,
+                        real_cfg,
+                        diffusion=dmatch,
+                        memory=None if natural_only else self._order_memory,
+                        speed_limit=c_k.speed_limit,
+                    )
+                    if self.hcd_cfg.enable_order_guidance and self.hcd_cfg.order_guidance_mode == "lagged":
+                        if reals[0].deviation > self.hcd_cfg.order_guide_min_dev_m:
+                            self._order_guide[k] = shift_profile_one_step(path_stations(reals[0].traj))
+                        else:
+                            self._order_guide.pop(k, None)
+                    for real in reals:
+                        if real.deviation < 1e-6:
+                            res = base
+                            post_viol = real.max_violation
+                        else:
+                            res = _shield(real.traj, k)
+                            n_shield_calls += 1
+                            post_viol = assignment_violation(
+                                res.trajectory_ego, agents, real.assignment, self.order_cfg, dmatch
+                            )
+                            res = dc_replace(
+                                res,
+                                intervened=bool(base.intervened or res.intervened),
+                                intervention_l2=base.intervention_l2 + res.intervention_l2,
+                                braking_applied=max(base.braking_applied, res.braking_applied),
+                                lat_shift_max=max(base.lat_shift_max, res.lat_shift_max),
+                            )
+                        results.append(res)
+                        cand_k.append(k)
+                        cand_info.append(real)
+                        cand_post_viol.append(post_viol)
+
+            # Temporal homotopy: on each shielded branch (path already repaired laterally),
+            # read its natural order class per agent and realize it (and the flipped /
+            # committed alternatives) by retiming along the path; re-shield retimed ones.
+            # Under gate-first variants (v3 nominal-preserving / v4 gate-symmetric), the
+            # baseline supervisory gate is computed first from original CBF results without
+            # evt_order, and Order runs only when the gate is active (start_k=1 for v3, 0 for v4).
+            gate_first = self.hcd_cfg.order_preserve_nominal or self.hcd_cfg.order_gate_symmetric
+            if self.hcd_cfg.enable_order_classes and not gate_first:
+                _apply_order_realization(start_k=0)
 
             # 4. Event-Triggered Supervisory Gate + v2.1 Feasibility/TTC/Progress Mode Selection
             c0 = corridors[0]
@@ -464,6 +646,11 @@ def build_hcd_planner(
             # Log the same stall predicate in both arms. Only its ability to
             # open the selector or refresh the hold is ablated.
             evt_any = self.hcd_cfg.triggers_selection(evt_safety, evt_route, evt_structure, evt_deadlock)
+            evt_order = False
+            if self.hcd_cfg.enable_order_classes and not gate_first and cand_info[0] is not None:
+                info0 = cand_info[0]
+                evt_order = bool(info0.deviation > 0.3 or info0.max_violation > self.order_cfg.feasible_tol_m)
+                evt_any = evt_any or evt_order
 
             supervisory_active = (
                 (not self.hcd_cfg.enable_supervisory_gate)
@@ -471,18 +658,25 @@ def build_hcd_planner(
                 or (self._supervisory_hold > 0 and self._prev_mode_idx != 0)
             )
 
+            if supervisory_active and self.hcd_cfg.enable_order_classes and gate_first:
+                _apply_order_realization(start_k=0 if self.hcd_cfg.order_gate_symmetric else 1)
+
+            NC = len(results)
+
             if not supervisory_active:
+                best_c = 0
                 best_k = 0
                 self._supervisory_hold = 0
             else:
-                scores = np.zeros(K, dtype=np.float64)
-                for k in range(K):
+                scores = np.zeros(NC, dtype=np.float64)
+                for ci in range(NC):
+                    k = cand_k[ci]
                     c = (
-                        _match_realized_corridor(results[k].trajectory_ego, corridors)
+                        _match_realized_corridor(results[ci].trajectory_ego, corridors)
                         if self.hcd_cfg.random_k_samples is not None
                         else corridors[k]
                     )
-                    r = results[k]
+                    r = results[ci]
                     coll_viol = r.max_static_viol + r.max_dyn_viol
                     prog = _route_progress_score(r.trajectory_ego, c)
 
@@ -514,10 +708,20 @@ def build_hcd_planner(
                     # Hysteresis to prevent frame-to-frame mode oscillation
                     if k == self._prev_mode_idx:
                         s += self.hcd_cfg.w_hysteresis
+                    info = cand_info[ci]
+                    if info is not None:
+                        s -= self.hcd_cfg.w_order_viol * info.max_violation
+                        s -= self.hcd_cfg.w_order_dev * info.deviation
+                        shared = [tok for tok in info.assignment if tok in self._order_memory]
+                        flips = sum(info.assignment[tok] != self._order_memory[tok] for tok in shared)
+                        if shared and flips == 0:
+                            s += self.hcd_cfg.w_order_keep
+                        s -= self.hcd_cfg.w_order_flip * flips
 
-                    scores[k] = s
+                    scores[ci] = s
 
-                best_k = int(np.argmax(scores))
+                best_c = int(np.argmax(scores))
+                best_k = cand_k[best_c]
                 if evt_any and best_k != 0:
                     self._supervisory_hold = 15  # 1.5s smooth maneuver completion hold
                 elif best_k == 0:
@@ -526,7 +730,12 @@ def build_hcd_planner(
                     self._supervisory_hold -= 1
 
             self._prev_mode_idx = best_k
-            best_res = results[best_k]
+            best_res = results[best_c]
+            best_info = cand_info[best_c]
+            if self.hcd_cfg.enable_order_classes:
+                self._order_memory = dict(best_info.assignment) if best_info is not None else {}
+            # Candidate -> branch map of this tick, for offline tracing
+            self.last_candidates = (list(cand_k), list(cand_info), best_c, list(results))
 
             # Record compact scientific diagnostics
             end_xy = ego_trajs[:, 39, :2]
@@ -553,8 +762,56 @@ def build_hcd_planner(
                             for r in results
                         )
                     ),
+                    "plan_ms": 1000.0 * (time.perf_counter() - t_plan0),
                 }
             )
+            if self.hcd_cfg.enable_order_classes:
+                self.diagnostics[-1].update(
+                    {
+                        "order_n_cand": float(NC),
+                        "order_n_agents": float(len(best_info.assignment)) if best_info else 0.0,
+                        "order_natural": float(best_info.natural) if best_info else 1.0,
+                        "order_dev": float(best_info.deviation) if best_info else 0.0,
+                        "order_viol": float(best_info.max_violation) if best_info else 0.0,
+                        "evt_order": float(evt_order),
+                        "order_n_shield": float(n_shield_calls),
+                        "order_sel_post_viol": float(cand_post_viol[best_c]),
+                        "order_n_lost_feas": float(
+                            sum(
+                                1
+                                for inf, pv in zip(cand_info, cand_post_viol)
+                                if inf is not None
+                                and inf.max_violation <= self.order_cfg.feasible_tol_m < pv
+                            )
+                        ),
+                        "order_sel_lost_feas": float(
+                            best_info is not None
+                            and best_info.max_violation <= self.order_cfg.feasible_tol_m < cand_post_viol[best_c]
+                        ),
+                        "order_sel_nominal": float(best_k == 0),
+                        "order_nom_modified": float(
+                            cand_info[0] is not None and cand_info[0].deviation >= 1e-6
+                        ),
+                        "order_nom_mod_closed": float(
+                            (not supervisory_active)
+                            and cand_info[0] is not None
+                            and cand_info[0].deviation >= 1e-6
+                        ),
+                        "order_sel_alt_retimed": float(
+                            best_k != 0 and best_info is not None and best_info.deviation >= 1e-6
+                        ),
+                        "order_sel_retimed": float(
+                            best_info is not None and best_info.deviation >= 1e-6
+                        ),
+                    }
+                )
+                if self.hcd_cfg.enable_order_guidance:
+                    self.diagnostics[-1].update(
+                        {
+                            "order_n_guided": float(len(guide_dev)),
+                            "order_guide_dev_sel": float(guide_dev.get(best_k, 0.0)),
+                        }
+                    )
 
             # Convert [x, y, cos, sin] -> [x, y, heading] -> nuPlan InterpolatedTrajectory
             best_traj = best_res.trajectory_ego

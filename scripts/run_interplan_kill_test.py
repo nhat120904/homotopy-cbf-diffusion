@@ -21,6 +21,11 @@ def main() -> None:
     ap.add_argument("--scenario-names", nargs="+", help="Exact subset of the chosen filter, overriding --per-type")
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--simulation-seed", type=int, help="Seed simulator RNGs on every rollout, leaving planner noise unchanged")
+    ap.add_argument(
+        "--planner-seed",
+        type=int,
+        help="Diffusion noise seed of HCD-family planners (default: their built-in 42); independent of --simulation-seed",
+    )
     ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     ap.add_argument("--output-dir", type=Path, default=Path("outputs/interplan_kill_test_24"))
     args = ap.parse_args()
@@ -36,6 +41,7 @@ def main() -> None:
         scenario_filter=args.scenario_filter,
         workers=args.workers,
         simulation_seed=args.simulation_seed,
+        planner_seed=args.planner_seed,
         device=args.device,
     )
 

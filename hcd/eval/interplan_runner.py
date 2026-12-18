@@ -133,7 +133,10 @@ def compose_interplan_cfg(
     return cfg
 
 
-def build_planner_by_name(name: str, ckpt_dir: Path, device: str = "cpu") -> Any:
+def build_planner_by_name(
+    name: str, ckpt_dir: Path, device: str = "cpu", planner_seed: Optional[int] = None
+) -> Any:
+    """`planner_seed` sets the diffusion noise seed of HCD-family planners (default 42)."""
     if name == "idm":
         return build_safe_idm_planner()
     if name == "dp_uncond":
@@ -151,14 +154,25 @@ def build_planner_by_name(name: str, ckpt_dir: Path, device: str = "cpu") -> Any
         "hcd_no_deadlock",
         "hcd_with_deadlock",
         "hcd_full",
+        "hcd_order",
+        "hcd_order_guided",
+        "hcd_order_guided_lagged",
+        "hcd_order_natural_only",
+        "hcd_order_nominal_preserving",
+        "hcd_order_gate_symmetric",
+        "hcd_order_shared_nbr",
         "hcd_shared_nbr",
         "dp_high_noise_cbf",
         "dp_pdm_offset_cbf",
+        "dp_pdm_offset_order",
         "dp_corridor_direct_cbf",
+        "dp_corridor_direct_order",
         "dp_random_k4_cbf",
         "dp_random_k16_cbf",
     ):
-        return build_hcd_planner(ckpt_dir=ckpt_dir, variant=name, device=device)
+        return build_hcd_planner(ckpt_dir=ckpt_dir, variant=name, device=device, planner_seed=planner_seed)
+    if planner_seed is not None:
+        raise ValueError(f"--planner-seed is only supported by HCD-family planners, not {name}")
     raise ValueError(f"Unknown planner name: {name}")
 
 
@@ -173,11 +187,13 @@ def _init_worker(
     scenario_filter: str,
     device: str,
     simulation_seed: Optional[int] = None,
+    planner_seed: Optional[int] = None,
 ) -> None:
     import torch
 
     torch.set_num_threads(1)
     _WORKER["simulation_seed"] = simulation_seed
+    _WORKER["planner_seed"] = planner_seed
     if simulation_seed is not None:
         _seed_simulation(simulation_seed)
     _WORKER["data_root"] = Path(data_root_s)
@@ -199,6 +215,11 @@ def _seed_simulation(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+
+
+def _effective_planner_seed(planner: Any) -> Optional[int]:
+    cfg = getattr(planner, "hcd_cfg", None)
+    return int(cfg.base_seed) if cfg is not None else None
 
 
 def _eval_one_task(task: Tuple[str, str]) -> Dict[str, Any]:
@@ -240,7 +261,10 @@ def _eval_one_task(task: Tuple[str, str]) -> Dict[str, Any]:
 
     if planner_name not in _WORKER["planners"]:
         _WORKER["planners"][planner_name] = build_planner_by_name(
-            planner_name, ckpt_dir=_WORKER["ckpt_dir"], device=_WORKER["device"]
+            planner_name,
+            ckpt_dir=_WORKER["ckpt_dir"],
+            device=_WORKER["device"],
+            planner_seed=_WORKER.get("planner_seed"),
         )
     planner = _WORKER["planners"][planner_name]
     seed = _WORKER["simulation_seed"]
@@ -299,6 +323,7 @@ def _eval_one_task(task: Tuple[str, str]) -> Dict[str, Any]:
         "error": "",
         "wall_s": wall_s,
         "simulation_seed": seed,
+        "planner_seed": _effective_planner_seed(planner),
         "ticks": len(sim.history.data),
         **scores,
     }
@@ -319,6 +344,7 @@ def run_interplan_benchmark(
     device: str = "cpu",
     scenario_names: Optional[List[str]] = None,
     simulation_seed: Optional[int] = None,
+    planner_seed: Optional[int] = None,
 ) -> pd.DataFrame:
     """Run stratified official interPlan benchmark across planners with CSV resume."""
     from nuplan.common.utils.distributed_scenario_filter import DistributedMode, DistributedScenarioFilter
@@ -375,6 +401,7 @@ def run_interplan_benchmark(
             scenario_filter,
             device,
             simulation_seed,
+            planner_seed,
         ),
     ) as pool:
         order = {s.scenario_name: idx for idx, s in enumerate(selected)}
@@ -390,6 +417,10 @@ def run_interplan_benchmark(
                 seeds = df_p.get("simulation_seed", pd.Series(np.nan, index=df_p.index))
                 if not (seeds.isna() if simulation_seed is None else seeds.eq(simulation_seed)).all():
                     raise ValueError(f"Different simulation seed in {csv_p}. Choose a separate output directory.")
+                # Rows written before planner seeds were recorded used the default base seed 42.
+                p_seeds = df_p.get("planner_seed", pd.Series(np.nan, index=df_p.index)).fillna(42)
+                if not p_seeds.eq(42 if planner_seed is None else planner_seed).all():
+                    raise ValueError(f"Different planner seed in {csv_p}. Choose a separate output directory.")
                 if "error" in df_p:
                     df_p = df_p[df_p.error.isna()]
                 df_p = df_p[df_p.score.notna()]

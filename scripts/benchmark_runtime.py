@@ -126,11 +126,9 @@ def _measure_planner(
 ) -> Dict[str, Any]:
     from hydra.utils import instantiate
     from nuplan.planning.simulation.callback.multi_callback import MultiCallback
-    from nuplan.planning.simulation.planner.planner_utils import TrajectorySamplingArgs
+    from nuplan.planning.simulation.planner.abstract_planner import PlannerInitialization
     from nuplan.planning.simulation.simulation import Simulation
     from nuplan.planning.simulation.simulation_setup import SimulationSetup
-    from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
-    from nuplan.planning.simulation.planner.abstract_planner import PlannerInitialization
 
     planner = runner.build_planner_by_name(planner_name, ckpt_dir=ckpt_dir, device="cpu")
     all_step_ms: List[float] = []

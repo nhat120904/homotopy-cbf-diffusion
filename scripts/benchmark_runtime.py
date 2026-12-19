@@ -21,12 +21,9 @@ from hcd.eval import interplan_runner as runner
 
 PLANNERS = [
     "dp_uncond",
-    "dp_single_cbf",
-    "dp_corridor_direct_cbf",
     "dp_pdm_offset_cbf",
-    "hcd_shared_nbr",
     "hcd_full",
-    "dp_random_k16_cbf",
+    "hcd_order_gate_symmetric",
 ]
 
 IP_SCENARIOS = [
@@ -116,12 +113,18 @@ def _load_nuplan_scenarios(workspace: Path, tmp_dir: Path) -> List[Tuple[str, st
     return out
 
 
+def _sync(device: str) -> None:
+    if device == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
 def _measure_planner(
     planner_name: str,
     scenarios: List[Tuple[str, str, Any, Any]],
     ckpt_dir: Path,
     ticks_per_scene: int,
     warmup_ticks: int,
+    device: str = "cpu",
     decompose: bool = False,
 ) -> Dict[str, Any]:
     from hydra.utils import instantiate
@@ -130,12 +133,17 @@ def _measure_planner(
     from nuplan.planning.simulation.simulation import Simulation
     from nuplan.planning.simulation.simulation_setup import SimulationSetup
 
-    planner = runner.build_planner_by_name(planner_name, ckpt_dir=ckpt_dir, device="cpu")
+    if device == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+
+    planner = runner.build_planner_by_name(planner_name, ckpt_dir=ckpt_dir, device=device)
     all_step_ms: List[float] = []
     comp_ms: Dict[str, List[float]] = {
         "corridor_extraction_ms": [],
         "parallel_diffusion_ms": [],
         "cbf_shield_ms": [],
+        "order_realization_ms": [],
         "other_ms": [],
     }
     tick_bucket: Dict[str, float] = {}
@@ -143,32 +151,49 @@ def _measure_planner(
     orig_corr = hp_mod.extract_homotopy_corridors
     orig_samp = hp_mod.sample_homotopy_parallel_diffusion
     orig_cbf = hp_mod.shield_trajectory_cbf_qp
+    orig_ord = hp_mod.realize_order_classes
 
     if decompose:
         @functools.wraps(orig_corr)
         def timed_corr(*a: Any, **kw: Any) -> Any:
+            _sync(device)
             t0 = time.perf_counter()
             res = orig_corr(*a, **kw)
+            _sync(device)
             tick_bucket["corridor_extraction_ms"] = tick_bucket.get("corridor_extraction_ms", 0.0) + (time.perf_counter() - t0) * 1e3
             return res
 
         @functools.wraps(orig_samp)
         def timed_samp(*a: Any, **kw: Any) -> Any:
+            _sync(device)
             t0 = time.perf_counter()
             res = orig_samp(*a, **kw)
+            _sync(device)
             tick_bucket["parallel_diffusion_ms"] = tick_bucket.get("parallel_diffusion_ms", 0.0) + (time.perf_counter() - t0) * 1e3
             return res
 
         @functools.wraps(orig_cbf)
         def timed_cbf(*a: Any, **kw: Any) -> Any:
+            _sync(device)
             t0 = time.perf_counter()
             res = orig_cbf(*a, **kw)
+            _sync(device)
             tick_bucket["cbf_shield_ms"] = tick_bucket.get("cbf_shield_ms", 0.0) + (time.perf_counter() - t0) * 1e3
+            return res
+
+        @functools.wraps(orig_ord)
+        def timed_ord(*a: Any, **kw: Any) -> Any:
+            _sync(device)
+            t0 = time.perf_counter()
+            res = orig_ord(*a, **kw)
+            _sync(device)
+            tick_bucket["order_realization_ms"] = tick_bucket.get("order_realization_ms", 0.0) + (time.perf_counter() - t0) * 1e3
             return res
 
         hp_mod.extract_homotopy_corridors = timed_corr
         hp_mod.sample_homotopy_parallel_diffusion = timed_samp
         hp_mod.shield_trajectory_cbf_qp = timed_cbf
+        hp_mod.realize_order_classes = timed_ord
 
     try:
         for domain, label, sc, cfg in scenarios:
@@ -201,8 +226,10 @@ def _measure_planner(
                     break
                 p_input = sim.get_planner_input()
                 tick_bucket.clear()
+                _sync(device)
                 t0 = time.perf_counter()
                 traj = planner.compute_planner_trajectory(p_input)
+                _sync(device)
                 tot_ms = (time.perf_counter() - t0) * 1e3
                 sim.propagate(traj)
                 if step_i >= warmup_ticks:
@@ -211,25 +238,31 @@ def _measure_planner(
                         c_ms = tick_bucket.get("corridor_extraction_ms", 0.0)
                         d_ms = tick_bucket.get("parallel_diffusion_ms", 0.0)
                         s_ms = tick_bucket.get("cbf_shield_ms", 0.0)
+                        o_ms = tick_bucket.get("order_realization_ms", 0.0)
                         comp_ms["corridor_extraction_ms"].append(c_ms)
                         comp_ms["parallel_diffusion_ms"].append(d_ms)
                         comp_ms["cbf_shield_ms"].append(s_ms)
-                        comp_ms["other_ms"].append(max(0.0, tot_ms - c_ms - d_ms - s_ms))
+                        comp_ms["order_realization_ms"].append(o_ms)
+                        comp_ms["other_ms"].append(max(0.0, tot_ms - c_ms - d_ms - s_ms - o_ms))
     finally:
         if decompose:
             hp_mod.extract_homotopy_corridors = orig_corr
             hp_mod.sample_homotopy_parallel_diffusion = orig_samp
             hp_mod.shield_trajectory_cbf_qp = orig_cbf
+            hp_mod.realize_order_classes = orig_ord
 
     arr = np.asarray(all_step_ms, dtype=np.float64)
     res: Dict[str, Any] = {
         "planner": planner_name,
+        "device": device,
         "ticks": int(arr.size),
         "mean_ms": float(np.mean(arr)),
         "median_ms": float(np.median(arr)),
         "p95_ms": float(np.percentile(arr, 95)),
         "min_ms": float(np.min(arr)),
         "max_ms": float(np.max(arr)),
+        "peak_gpu_alloc_mb": float(torch.cuda.max_memory_allocated() / 1e6) if device == "cuda" else None,
+        "peak_gpu_reserved_mb": float(torch.cuda.max_memory_reserved() / 1e6) if device == "cuda" else None,
     }
     if decompose:
         res["components_ms"] = {
@@ -237,22 +270,30 @@ def _measure_planner(
                 "mean_ms": float(np.mean(v)),
                 "median_ms": float(np.median(v)),
                 "p95_ms": float(np.percentile(v, 95)),
-                "share_pct": float(100.0 * np.sum(v) / np.sum(arr)),
+                "share_pct": float(100.0 * np.sum(v) / np.sum(arr)) if np.sum(arr) > 0 else 0.0,
             }
             for k, v in comp_ms.items()
         }
+    del planner
+    if device == "cuda":
+        torch.cuda.empty_cache()
     return res
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--workspace", type=Path, default=Path.home() / "nuplan_workspace")
-    ap.add_argument("--out-dir", type=Path, default=Path("outputs/validation_runtime"))
+    ap.add_argument("--out-dir", "--output-dir", dest="out_dir", type=Path, default=Path("outputs/validation_runtime"))
+    ap.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     ap.add_argument("--threads", type=int, default=1)
-    ap.add_argument("--ticks-per-scene", type=int, default=15)
-    ap.add_argument("--warmup-ticks", type=int, default=1)
+    ap.add_argument("--ticks-per-scene", type=int, default=20)
+    ap.add_argument("--warmup-ticks", type=int, default=3)
+    ap.add_argument("--interplan-only", action="store_true", help="Benchmark only interPlan scenes (useful if Test14-hard DBs are absent)")
     ap.add_argument("--planners", nargs="+", default=PLANNERS)
     args = ap.parse_args()
+
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("--device cuda requested, but torch.cuda.is_available() is False.")
 
     for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
         os.environ[k] = str(args.threads)
@@ -262,28 +303,48 @@ def main() -> None:
     ckpt_dir = args.workspace / "checkpoints/diffusion_planner"
     with tempfile.TemporaryDirectory(prefix="hcd_rt_") as td:
         tmp = Path(td)
-        scenarios = _load_interplan_scenarios(args.workspace, tmp) + _load_nuplan_scenarios(args.workspace, tmp)
+        scenarios = _load_interplan_scenarios(args.workspace, tmp)
+        if not args.interplan_only:
+            scenarios = scenarios + _load_nuplan_scenarios(args.workspace, tmp)
         rows = []
         for pl in args.planners:
             row = _measure_planner(
-                pl, scenarios, ckpt_dir,
+                pl,
+                scenarios,
+                ckpt_dir,
                 ticks_per_scene=args.ticks_per_scene,
                 warmup_ticks=args.warmup_ticks,
-                decompose=(pl == "hcd_full"),
+                device=args.device,
+                decompose=(pl in ("hcd_full", "hcd_order_gate_symmetric")),
             )
             rows.append(row)
-            print(f"{pl:24s} | n={row['ticks']:3d} | mean={row['mean_ms']:6.1f} | med={row['median_ms']:6.1f} | p95={row['p95_ms']:6.1f} ms", flush=True)
+            mem_s = f" | peak_vram={row['peak_gpu_alloc_mb']:.1f} MB" if row["peak_gpu_alloc_mb"] is not None else ""
+            print(
+                f"{pl:26s} | {args.device:4s} | n={row['ticks']:3d} | mean={row['mean_ms']:6.1f} | "
+                f"med={row['median_ms']:6.1f} | p95={row['p95_ms']:6.1f} ms{mem_s}",
+                flush=True,
+            )
 
+    hw: Dict[str, Any] = {
+        "platform": platform.platform(),
+        "processor": platform.processor(),
+        "machine": platform.machine(),
+        "cpu_count": os.cpu_count(),
+        "torch_version": str(torch.__version__),
+        "torch_num_threads": int(torch.get_num_threads()),
+        "device": args.device,
+    }
+    if args.device == "cuda":
+        props = torch.cuda.get_device_properties(0)
+        hw.update(
+            {
+                "cuda_version": str(torch.version.cuda),
+                "gpu_name": str(props.name),
+                "gpu_total_mem_mb": float(props.total_memory / 1e6),
+            }
+        )
     summary = {
-        "hardware": {
-            "platform": platform.platform(),
-            "processor": platform.processor(),
-            "machine": platform.machine(),
-            "cpu_count": os.cpu_count(),
-            "torch_version": str(torch.__version__),
-            "torch_num_threads": int(torch.get_num_threads()),
-            "device": "cpu",
-        },
+        "hardware": hw,
         "scenarios": [{"domain": d, "label": l} for d, l, _, _ in scenarios],
         "warmup_ticks_per_scene": args.warmup_ticks,
         "measured_ticks_per_scene": args.ticks_per_scene,

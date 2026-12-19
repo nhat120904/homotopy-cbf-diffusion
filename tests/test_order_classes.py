@@ -602,3 +602,48 @@ def test_gate_symmetric_open_gate_runs_order_on_all_four_branches_symmetrically(
     assert p_cbf._order_memory == {} and p_cbf._supervisory_hold == 0 and p_cbf._prev_mode_idx == 0 and p_cbf.diagnostics == []
 
 
+def test_phase3_matched_controls_config_and_invariants(monkeypatch):
+    """Verify opt-in Phase 3 matched controls match HCD (Ours) downstream gate-symmetric Order semantics."""
+    trajs = np.stack([_straight(9.0), _straight(5.0), _straight(9.0, 3.5, x_shift=10.0), _straight(9.0, -3.5)], axis=0)
+    cut_in = [_make_tracked_vehicle("cut", 11.0, 3.2, 6.0, -1.2)]
+
+    for variant, expected_posthoc, expected_shared in [
+        ("dp_corridor_direct_order_gate_symmetric", "corridor_direct", False),
+        ("hcd_order_gate_symmetric_shared_nbr", None, True),
+    ]:
+        # Closed gate: nominal preserved, no Order work
+        p_closed, inp_c, calls_c = _make_mock_planner_harness(
+            monkeypatch, variant, ego_trajs=trajs, tracked_objects=cut_in, nom_goal_ok=True
+        )
+        assert p_closed.hcd_cfg.enable_order_classes is True
+        assert p_closed.hcd_cfg.order_natural_only is True
+        assert p_closed.hcd_cfg.order_gate_symmetric is True
+        assert p_closed.hcd_cfg.enable_deadlock_trigger is False
+        assert p_closed.hcd_cfg.posthoc_proposal_mode == expected_posthoc
+        assert p_closed.hcd_cfg.share_nominal_neighbors is expected_shared
+        p_closed.compute_planner_trajectory(inp_c)
+        dc = p_closed.diagnostics[-1]
+        assert dc["sup_active"] == 0.0
+        assert dc["evt_order"] == 0.0
+        assert dc["order_nom_mod_closed"] == 0.0
+        assert dc["order_n_shield"] == 4.0 and len(calls_c) == 4
+
+        # Open gate: symmetric Natural Order across all K=4 branches
+        p_open, inp_o, calls_o = _make_mock_planner_harness(
+            monkeypatch, variant, ego_trajs=trajs, tracked_objects=cut_in, nom_goal_ok=False
+        )
+        p_open.compute_planner_trajectory(inp_o)
+        do = p_open.diagnostics[-1]
+        assert do["sup_active"] == 1.0
+        assert do["evt_order"] == 0.0
+        assert do["order_nom_mod_closed"] == 0.0
+        assert do["order_nom_modified"] == 1.0
+        assert do["order_n_shield"] > 4.0 and len(calls_o) > 4
+        cand_k, cand_info, _, _ = p_open.last_candidates
+        assert cand_k == [0, 1, 2, 3]
+        assert all(info is not None for info in cand_info)
+
+
+
+
+

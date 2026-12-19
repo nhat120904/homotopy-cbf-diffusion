@@ -231,7 +231,7 @@ def build_hcd_planner(
             enable_cbf=True,
             single_mode_only=False,
         )
-    elif variant in ("hcd_shared_nbr", "hcd_order_shared_nbr"):
+    elif variant in ("hcd_shared_nbr", "hcd_order_shared_nbr", "hcd_order_gate_symmetric_shared_nbr"):
         hcfg = HCDConfig(
             mode_variant=variant,
             enable_homotopy=True,
@@ -239,7 +239,9 @@ def build_hcd_planner(
             enable_cbf=True,
             single_mode_only=False,
             share_nominal_neighbors=True,
-            enable_order_classes=variant == "hcd_order_shared_nbr",
+            enable_order_classes=variant in ("hcd_order_shared_nbr", "hcd_order_gate_symmetric_shared_nbr"),
+            order_natural_only=variant == "hcd_order_gate_symmetric_shared_nbr",
+            order_gate_symmetric=variant == "hcd_order_gate_symmetric_shared_nbr",
         )
     elif variant in ("dp_random_k4_cbf", "dp_random_k16_cbf"):
         k_rand = 4 if variant == "dp_random_k4_cbf" else 16
@@ -271,7 +273,11 @@ def build_hcd_planner(
             posthoc_proposal_mode="pdm_offset",
             enable_order_classes=variant == "dp_pdm_offset_order",
         )
-    elif variant in ("dp_corridor_direct_cbf", "dp_corridor_direct_order"):
+    elif variant in (
+        "dp_corridor_direct_cbf",
+        "dp_corridor_direct_order",
+        "dp_corridor_direct_order_gate_symmetric",
+    ):
         # B1 Ablation 3 (Steelman): Branch 0 = Diffusion-Planner, Branches 1..3 = raw HD-map corridor references (NO diffusion denoising!) + exact same Shield & Selector
         hcfg = HCDConfig(
             mode_variant=variant,
@@ -279,7 +285,9 @@ def build_hcd_planner(
             enable_cbf=True,
             single_mode_only=False,
             posthoc_proposal_mode="corridor_direct",
-            enable_order_classes=variant == "dp_corridor_direct_order",
+            enable_order_classes=variant in ("dp_corridor_direct_order", "dp_corridor_direct_order_gate_symmetric"),
+            order_natural_only=variant == "dp_corridor_direct_order_gate_symmetric",
+            order_gate_symmetric=variant == "dp_corridor_direct_order_gate_symmetric",
         )
     else:
         raise ValueError(f"Unknown HCD variant: {variant}")

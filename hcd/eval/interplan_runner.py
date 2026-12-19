@@ -160,6 +160,7 @@ def build_planner_by_name(
         "hcd_order_natural_only",
         "hcd_order_nominal_preserving",
         "hcd_order_gate_symmetric",
+        "hcd_order_gate_symmetric_shared_nbr",
         "hcd_order_shared_nbr",
         "hcd_shared_nbr",
         "dp_high_noise_cbf",
@@ -167,6 +168,7 @@ def build_planner_by_name(
         "dp_pdm_offset_order",
         "dp_corridor_direct_cbf",
         "dp_corridor_direct_order",
+        "dp_corridor_direct_order_gate_symmetric",
         "dp_random_k4_cbf",
         "dp_random_k16_cbf",
     ):

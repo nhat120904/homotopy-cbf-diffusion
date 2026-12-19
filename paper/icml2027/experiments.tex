@@ -1,899 +1,208 @@
 \section{Experiments}
 \label{sec:experiments}
 
-We conduct extensive closed-loop experiments to
-investigate the effectiveness of HCD in improving
-the behavioral generalization of frozen diffusion
-planners. Our evaluation addresses three fundamental
-questions:
-
-\begin{itemize}
-    \item Can HCD improve planning performance in
-    unfamiliar driving scenarios without retraining
-    the underlying diffusion model?
-
-    \item Why does stochastic trajectory sampling
-    fail to discover and preserve functionally
-    distinct maneuvers?
-
-    \item How do homotopy-guided exploration,
-    maneuver-consistent diffusion, and contingent
-    barrier shielding contribute to successful
-    closed-loop execution?
-\end{itemize}
-
+We evaluate HCD in closed-loop simulation to test whether structured space--time maneuver preservation improves OOD generalization while maintaining nominal driving quality, diagnose why stochastic sampling fails, and isolate when homotopy-guided diffusion adds value beyond geometric corridors.
 
 \subsection{Experimental Setup}
-\label{sec:experimental_setup}
+\label{sec:exp_setup}
 
-\paragraph{Datasets and benchmarks.}
-We evaluate HCD on interPlan~\citep{interplan}
-and nuPlan~\citep{nuplan}, which provide complementary
-benchmarks for assessing planning performance in
-challenging and ordinary driving scenarios.
+\begin{table*}[t]
+\centering
+\caption{
+Closed-loop performance on official \textbf{interPlan-80} (8 categories $\times$ 10 scenarios).
+Upper block: published reference results \citep{sah} for cross-study context.
+Lower block: local controlled evaluation with identical frozen checkpoint, simulator, and seeds.
+Across three denoising seeds, HCD (Ours) achieves \textbf{59.35\,$\pm$\,1.68} vs.\ 52.36\,$\pm$\,2.11 for HCD w/o Natural Order.
+}
+\label{tab:interplan_main}
+\footnotesize
+\renewcommand{\arraystretch}{0.92}
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrrr@{}}
+\toprule
+Planner & Constr. & Acc. & Jayw. & Nudge & Overt. & LTD & MTD & HTD & Score $\uparrow$ \\
+\midrule
+\multicolumn{10}{l}{\emph{Published reference context \citep{sah}}} \\
+PDM-Closed~\citep{pdm} & 18 & 0 & 48 & 74 & 9 & 62 & 62 & 62 & 42 \\
+PlanTF~\citep{plantf} & 9 & 0 & 33 & 49 & 9 & 50 & 40 & 73 & 33 \\
+PLUTO~\citep{pluto} & 54 & 9 & 56 & 82 & 17 & 47 & 47 & 68 & 48 \\
+HybridLLMPlanner~\citep{interplan} & 27 & 20 & 48 & 93 & 28 & 81 & 48 & 80 & 53 \\
+Diffusion Planner~\citep{dp} & 17 & 0 & 7 & 70 & 15 & 41 & 22 & 17 & 24 \\
+Diffusion-ES~\citep{diffusiones} & 71 & 51 & 13 & 88 & 52 & 61 & 58 & 61 & 57 \\
+SAH-Drive~\citep{sah} & 72 & 44 & 47 & 80 & 78 & 64 & 63 & 63 & 64 \\
+\midrule
+\multicolumn{10}{l}{\emph{Local controlled evaluation (shared frozen checkpoint and simulator)}} \\
+Diffusion Planner & 8.92 & 0.00 & 25.73 & 60.40 & 24.60 & 40.77 & 21.34 & 16.31 & 24.76 \\
+Offset + CBF & 61.74 & \textbf{15.50} & 49.21 & 69.41 & 24.51 & 44.29 & 57.78 & 49.90 & 46.54 \\
+Direct + CBF & \textbf{75.87} & 0.00 & 77.14 & 58.97 & 33.01 & 49.39 & 57.36 & 48.08 & 49.98 \\
+HCD w/o Natural Order & 67.18 & 0.00 & 76.53 & 70.36 & 39.11 & 43.28 & 68.68 & 66.18 & 53.91 \\
+\textbf{HCD (Ours)} & 74.78 & 0.00 & \textbf{77.50} & \textbf{70.37} & \textbf{40.30} & \textbf{68.71} & \textbf{69.69} & \textbf{74.23} & \textbf{59.45} \\
+\bottomrule
+\end{tabular*}
+\vspace{-4pt}
+\end{table*}
 
-interPlan introduces systematic modifications to
-recorded traffic scenes, covering eight challenging
-scenario categories: construction zones, accident
-avoidance, jaywalking pedestrians, nudging around
-stationary vehicles, overtaking, and lane changes
-under three traffic densities. Following the balanced
-evaluation setting, we consider 80 scenarios with
-ten instances per category.
-
-For nuPlan, we evaluate on Val14, Test14-hard, and
-Test14-random. Val14 and Test14-random characterize
-general driving performance, while Test14-hard
-emphasizes challenging interactions. Our evaluation
-includes 1,118 Val14 scenarios, 272 Test14-hard
-scenarios, and 261 Test14-random scenarios.
-
-The balanced interPlan scenarios are also used for
-mechanistic analysis and method development.
-We therefore distinguish performance on this stress
-test from generalization to independent recordings.
-
-\paragraph{Evaluation metrics.}
-We adopt the standard closed-loop scores of interPlan
-and nuPlan, reported on a 0--100 scale. In addition
-to the aggregate planning score, we evaluate
-no-at-fault collision scores, drivable-area compliance,
-time-to-collision compliance, route progress, and
-passenger comfort.
-
-For mechanistic analysis, we distinguish geometric
-trajectory diversity from functional maneuver
-coverage. While the former measures spatial
-dispersion among generated trajectories, the latter
-measures the availability of trajectories that realize
-task-relevant maneuvers and satisfy the corresponding
-feasibility criteria.
-
-\paragraph{Baselines.}
-We compare HCD against representative rule-based,
-learning-based, and hybrid planners, including
-PDM-Closed~\citep{pdm}, PlanTF, PLUTO,
-Diffusion Planner~\citep{dp},
-Diffusion-ES~\citep{diffusiones},
-SAH-Drive~\citep{sah}, and PC-Diffuser~\citep{pc}.
-
-These methods represent complementary approaches
-to autonomous driving, including deterministic
-planning, learned trajectory generation, diffusion-based
-optimization, hybrid decision-making, and
-safety-constrained planning.
-
-\paragraph{Implementation details.}
-HCD is implemented upon the pretrained Diffusion
-Planner~\citep{dp}. All model parameters remain
-frozen throughout evaluation. At each planning step,
-we jointly generate four candidate trajectories
-using ten DPM-Solver++ denoising steps.
-
-The resulting candidates undergo maneuver-consistency
-correction and contingent barrier shielding before
-trajectory selection. HCD requires neither additional
-training data nor parameter optimization.
-
-For controlled comparisons, we use the same
-pretrained checkpoint, matched scenario identifiers,
-and identical simulation seeds.
-
+We evaluate on \textbf{interPlan}~\citep{interplan} and \textbf{nuPlan}~\citep{nuplan} using the official closed-loop composite score (0--100) together with no-at-fault collisions (NC), drivable-area compliance (DAC), time-to-collision compliance (TTC), route progress, and passenger comfort.
+Our primary OOD benchmark is the balanced \textbf{interPlan-80} suite (8 categories $\times$ 10 scenarios across 7 recordings), complemented by the expanded interPlan-308 traffic/long-tail collection (Appendix~\ref{app:extended}).
+For nominal preservation and multi-log interactive generalization, we evaluate full nuPlan splits: \textbf{Val14} non-reactive (1,118 scenarios, 328 recordings), \textbf{Test14-hard} non-reactive and reactive (272 scenarios, 160 recordings; 266 across 156 recordings disjoint from interPlan), and \textbf{Test14-random} reactive (261 scenarios, 148 recordings).
+We separate \emph{published reference results} \citep{pdm,plantf,pluto,interplan,dp,diffusiones,sah,search,pc} from \emph{local controlled evaluations} sharing the exact frozen Diffusion Planner checkpoint \citep{dp} ($K=4$, 10 DPM-Solver++ steps, fixed seeds).
+Controlled baselines include unguided \textbf{Diffusion Planner}, \textbf{Single + CBF}, stochastic sampling (\textbf{Random-K4/K16 + CBF}), deterministic lateral offsets (\textbf{Offset + CBF}), direct execution of the same HD-map corridors (\textbf{Direct + CBF}), and \textbf{HCD w/o Natural Order}.
 
 \subsection{Main Results}
 \label{sec:main_results}
 
-\paragraph{Generalization to challenging driving scenarios.}
-
 \begin{table*}[t]
 \centering
 \caption{
-Closed-loop planning performance on interPlan.
-Constr., Acc., Jayw., Nudge, and Overt. denote
-construction zones, accident avoidance, jaywalking,
-nudging, and overtaking, respectively.
-LTD, MTD, and HTD denote lane changes under low,
-medium, and high traffic densities.
-Baseline results are reported by \citet{sah}.
-HCD is evaluated on our balanced 80-scenario set;
-differences in scenario realization and simulator
-configuration should be considered when interpreting
-cross-study comparisons.
-}
-\label{tab:interplan_main}
-\small
-\setlength{\tabcolsep}{3.5pt}
-\begin{tabular*}{\textwidth}{
-@{\extracolsep{\fill}}lrrrrrrrrr@{}}
-\toprule
-Planner
-& Constr.
-& Acc.
-& Jayw.
-& Nudge
-& Overt.
-& LTD
-& MTD
-& HTD
-& Score $\uparrow$ \\
-\midrule
-
-PDM-Closed
-& 18 & 0 & 48 & 74 & 9
-& 62 & 62 & 62 & 42 \\
-
-PlanTF
-& 9 & 0 & 33 & 49 & 9
-& 50 & 40 & 73 & 33 \\
-
-PLUTO
-& 54 & 9 & 56 & 82 & 17
-& 47 & 47 & 68 & 48 \\
-
-HybridLLMPlanner
-& 27 & 20 & 48 & 93 & 28
-& 81 & 48 & 80 & 53 \\
-
-Diffusion Planner
-& 17 & 0 & 7 & 70 & 15
-& 41 & 22 & 17 & 24 \\
-
-Diffusion-ES
-& 71 & 51 & 13 & 88 & 52
-& 61 & 58 & 61 & 57 \\
-
-SAH-Drive
-& 72 & 44 & 47 & 80 & 78
-& 64 & 63 & 63 & 64 \\
-
-\midrule
-
-\textbf{HCD (Ours)}
-& 67.22 & 0.00 & 76.57 & 70.36 & 39.11
-& 43.28 & 69.21 & 65.66 & 53.93 \\
-
-\bottomrule
-\end{tabular*}
-\end{table*}
-
-Table~\ref{tab:interplan_main} summarizes closed-loop
-planning performance across eight challenging
-scenario categories.
-
-Despite operating entirely at inference time,
-HCD achieves an aggregate interPlan score of 53.93,
-substantially exceeding the reported performance of
-the underlying Diffusion Planner.
-
-The improvements are particularly pronounced in
-construction zones, pedestrian interactions, and
-medium- and high-density traffic. These scenarios
-require the planner to move beyond nominal lane
-following and consider alternative behaviors,
-including obstacle bypass, yielding, and
-route-restoring lane changes.
-
-HCD achieves a score of 67.22 in construction
-scenarios and 76.57 in pedestrian interactions.
-Its performance in these categories illustrates
-the complementary roles of structured spatial
-exploration and contingent safety correction:
-the former makes alternative passages available,
-while the latter assesses whether and when a
-candidate should be executed.
-
-Although HCD remains below Diffusion-ES and
-SAH-Drive in aggregate performance, it demonstrates
-that substantial behavioral adaptation can be
-obtained without retraining the underlying planner.
-
-Accident avoidance remains challenging, indicating
-that the available maneuver representation is
-insufficient for certain situations requiring more
-complex spatial and temporal coordination.
-
-
-\paragraph{Performance on standard driving benchmarks.}
-
-\begin{table*}[t]
-\centering
-\caption{
-Closed-loop planning performance on nuPlan.
-NR and R denote non-reactive and reactive simulation,
-respectively. Baseline results are obtained from
-\citet{dp,sah,pc}. The Test14 results reported by
-\citet{dp} correspond to their evaluation protocol.
-Published results provide comparative context;
-exact scenario manifests may differ across studies.
-A dash indicates an unavailable result.
+Closed-loop performance on full \textbf{nuPlan} splits (NR: non-reactive; R: reactive).
+Upper block: published reference context \citep{dp,sah,search,pc} (manifests and simulator settings may differ across studies).
+Lower block: local controlled evaluation on identical manifests (Val14: 1,118; Test14-hard: 272; Test14-random: 261).
+$^*$Earlier baseline runs retaining an optional stall trigger (Appendix~\ref{app:implementation}).
 }
 \label{tab:nuplan_main}
-\small
-\setlength{\tabcolsep}{5pt}
-\begin{tabular*}{\textwidth}{
-@{\extracolsep{\fill}}lrrrrrr@{}}
+\footnotesize
+\renewcommand{\arraystretch}{0.92}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
 \toprule
-&
-\multicolumn{2}{c}{Val14}
-&
-\multicolumn{2}{c}{Test14-hard}
-&
-\multicolumn{2}{c}{Test14-random} \\
-
-\cmidrule(lr){2-3}
-\cmidrule(lr){4-5}
-\cmidrule(lr){6-7}
-
-Planner
-& NR & R & NR & R & NR & R \\
+& \multicolumn{2}{c}{Val14} & \multicolumn{2}{c}{Test14-hard} & \multicolumn{2}{c}{Test14-random} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Planner & NR & R & NR & R & NR & R \\
 \midrule
-
-IDM
-& 75.60 & 77.33
-& 56.15 & 62.26
-& 70.39 & 74.42 \\
-
-PDM-Closed
-& 92.84 & 92.12
-& 65.08 & 75.19
-& 90.05 & 91.63 \\
-
-PlanTF
-& 84.27 & 76.95
-& 69.70 & 61.61
-& 85.62 & 79.58 \\
-
-PLUTO
-& 92.88 & 76.88
-& 80.08 & 76.88
-& 92.23 & 90.29 \\
-
-Diffusion Planner
-& 89.87 & 82.80
-& 75.99 & 69.22
-& 89.19 & 82.93 \\
-
-Diffusion Planner w/ refinement
-& 94.26 & 92.90
-& 78.87 & 82.00
-& 94.80 & 91.75 \\
-
-Diffusion-ES
-& -- & 92.00
-& 77.00 & 77.00
-& -- & -- \\
-
-SAH-Drive
-& 89.00 & 90.00
-& 78.00 & 83.00
-& 86.00 & 87.00 \\
-
-PC-Diffuser
-& -- & 88.00
-& -- & 78.00
-& -- & -- \\
-
+\multicolumn{7}{l}{\emph{Published reference context \citep{dp,sah,search,pc}}} \\
+IDM~\citep{treiber2000} & 75.60 & 77.33 & 56.15 & 62.26 & 70.39 & 74.42 \\
+PDM-Closed~\citep{pdm} & 92.84 & 92.12 & 65.08 & 75.19 & 90.05 & 91.63 \\
+PlanTF~\citep{plantf} & 84.27 & 76.95 & 69.70 & 61.61 & 85.62 & 79.58 \\
+PLUTO~\citep{pluto} & 92.88 & 76.88 & 80.08 & 76.88 & 92.23 & 90.29 \\
+Diffusion Planner~\citep{dp} & 89.87 & 82.80 & 75.99 & 69.22 & 89.19 & 82.93 \\
+Diffusion Planner w/ ref.~\citep{dp} & 94.26 & 92.90 & 78.87 & 82.00 & 94.80 & 91.75 \\
+Diffusion-ES~\citep{diffusiones} & -- & 92.00 & 77.00 & 77.00 & -- & -- \\
+SAH-Drive~\citep{sah} & 89.00 & 90.00 & 78.00 & 83.00 & 86.00 & 87.00 \\
+DiffuSearch~\citep{search} & -- & 91.39 & -- & 79.98 & -- & -- \\
+PC-Diffuser~\citep{pc} & -- & 88.00 & -- & 78.00 & -- & -- \\
 \midrule
-
-\textbf{HCD (Ours)}
-& 89.03 & --
-& 77.30 & 74.76
-& -- & 85.51 \\
-
+\multicolumn{7}{l}{\emph{Local controlled evaluation (shared frozen checkpoint and manifests)}} \\
+Diffusion Planner & 89.65 & -- & 75.39 & 68.47 & -- & 82.83 \\
+Direct + CBF & 85.14$^*$ & -- & 68.52$^*$ & 70.67 & -- & 83.92$^*$ \\
+Offset + CBF & \textbf{89.74}$^*$ & -- & 77.35$^*$ & 72.42 & -- & 85.78$^*$ \\
+HCD w/o Natural Order & 89.03 & -- & 77.30 & \textbf{74.76} & -- & 85.51 \\
+\textbf{HCD (Ours)} & 89.61 & -- & \textbf{78.25} & 74.69 & -- & \textbf{86.35} \\
 \bottomrule
 \end{tabular*}
+\vspace{-4pt}
 \end{table*}
 
-Beyond challenging modified scenarios, an effective
-inference-time planning framework should preserve
-the driving capabilities acquired by the pretrained
-model.
+\paragraph{Out-of-distribution generalization on interPlan.}
+Table~\ref{tab:interplan_main} shows that HCD improves the frozen Diffusion Planner from 24.76 to \textbf{59.45} ($+34.69$), simultaneously lifting NC ($52.5\%\to 91.9\%$), DAC ($86.3\%\to 100.0\%$), TTC ($50.0\%\to 87.5\%$), and comfort ($55.0\%\to 63.8\%$). Under the same protocol, HCD outperforms Offset + CBF ($+12.91$), Direct + CBF ($+9.47$), and HCD w/o Natural Order ($+5.53$). The breakdown reflects complementary spatial and temporal roles: homotopy-guided diffusion and shielding unlock construction-zone bypasses (74.78) and pedestrian yielding (77.50), while natural interaction-order refinement drives the largest gains in lane-changing traffic (LTD: $43.28\to 68.71$; HTD: $66.18\to 74.23$).
+In published context, HCD exceeds HybridLLMPlanner (53) and Diffusion-ES (57) and is competitive with DiffuSearch's lane-change scores (68.8/67.9/62.9 under IDM agents \citep{search}), while trailing SAH-Drive (64), which trains a hybrid switching network atop PDM-Closed. Accident sites remain unsolved (0.00) because multi-lane blockages require multi-stage paths beyond four corridor templates.
+Similar gains hold on expanded interPlan-308 (Appendix Table~\ref{tab:context}): HCD reaches \textbf{67.21} overall ($+15.86$ over Diffusion Planner, $+3.69$ over HCD w/o Order across all seven recordings) and leads on balanced Macro-8 (\textbf{59.10} vs.\ 54.18 for Offset + CBF$^*$) and long-tail LT-50 (\textbf{52.59} vs.\ 43.67).
 
-As shown in Table~\ref{tab:nuplan_main},
-HCD achieves competitive performance on nuPlan,
-particularly on Test14-hard under reactive
-simulation, where it obtains a score of 74.76
-compared with the published Diffusion Planner
-score of 69.22.
-
-On Val14, HCD maintains an aggregate score close
-to that of the original diffusion backbone,
-while achieving improved scores on both reactive
-and non-reactive Test14-hard.
-
-The performance difference across benchmarks
-suggests that structured maneuver exploration is
-particularly relevant when nominal predictions
-are insufficient to resolve challenging interactions.
-
-These results establish the practical value of HCD
-as a training-free adaptation framework, rather
-than as a replacement for specialized planners
-trained or optimized specifically for closed-loop
-performance.
-
+\paragraph{Interactive generalization and nominal preservation on nuPlan.}
+In Table~\ref{tab:nuplan_main}, HCD improves challenging interactive driving over the frozen backbone: Test14-hard increases by $+6.22$ reactive ($68.47\to 74.69$) and $+2.86$ non-reactive ($75.39\to \mathbf{78.25}$), while Test14-random reactive rises by $+3.52$ ($82.83\to \mathbf{86.35}$). Restricting Test14-hard to the 156 recordings disjoint from interPlan preserves these margins (\textbf{74.33} R and \textbf{78.39} NR).
+On Val14 non-reactive (1,118 scenarios, 328 recordings), HCD matches Diffusion Planner's aggregate score (\textbf{89.61} vs.\ 89.65) while exceeding Direct + CBF$^*$ ($+4.48$) and HCD w/o Natural Order ($+0.59$). Sub-metrics (Appendix Table~\ref{tab:nuplan_submetrics}) show higher safety (NC $96.91\%$ vs.\ $95.89\%$; 54 vs.\ 63 zero-score failures), slightly lower progress ($93.21\%$ vs.\ $94.28\%$), and lower comfort ($88.64\%$ vs.\ $94.54\%$). Because the gate remains closed on $85.8\%$ of Val14 ticks, most of this comfort gap already appears in HCD w/o Natural Order ($89.71\%$) and stems mainly from barrier braking rather than temporal order refinement.
 
 \subsection{Empirical Analysis of Maneuver Collapse}
 \label{sec:maneuver_collapse}
 
-We next investigate the limitations of stochastic
-exploration in frozen diffusion planning and examine
-the underlying mechanism motivating our
-homotopy-consistent formulation.
-
-\paragraph{Does trajectory diversity imply maneuver diversity?}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.78\textwidth]{figures/asymmetric_responsiveness.pdf}
+\vspace{-5pt}
+\caption{\textbf{Asymmetric directional responsiveness in frozen diffusion planning.} Equal-magnitude ($2\,$m) longitudinal and lateral perturbations injected into identical intermediate denoising states yield $56.6\%$ median final retention longitudinally versus only $0.1\%$ laterally at denoising step~7 (96 observations; interquartile ranges shown).}
+\label{fig:asymmetric_responsiveness}
+\vspace{-5pt}
+\end{figure*}
 
 \begin{table}[t]
 \centering
-\caption{
-Geometric diversity and feasible passing availability
-on 309 observations from 39 static-obstruction
-scenarios. Increasing stochastic sampling produces
-limited improvements in functional maneuver coverage.
-}
+\caption{Geometric lateral spread vs.\ feasible passing availability across 309 observations from 39 static-obstruction interPlan scenes.}
 \label{tab:maneuver_diversity}
-\small
+\footnotesize
+\renewcommand{\arraystretch}{0.90}
 \setlength{\tabcolsep}{4pt}
-\begin{tabular}{lrr}
+\begin{tabular}{@{}lrr@{}}
 \toprule
-Generation strategy
-& Spread (m)
-& Pass (\%) \\
+Generation strategy & Spread (m) & Pass (\%) \\
 \midrule
-Random ($K=4$)
-& 0.15 & 30.1 \\
-
-Random ($K=8$)
-& 0.20 & 30.9 \\
-
-Random ($K=16$)
-& 0.24 & 31.9 \\
-
-High noise ($K=8$)
-& 0.67 & 34.4 \\
-
-Direct corridor
-& 4.50 & 39.8 \\
-
-Homotopy guidance
-& 1.24 & 35.7 \\
-
-\textbf{Guidance + HCDP}
-& 3.07 & \textbf{42.4} \\
-
+Random ($K=4$ / $8$ / $16$) & 0.15 / 0.20 / 0.24 & 30.1 / 30.9 / 31.9 \\
+High noise ($K=8$) & 0.67 & 34.4 \\
+Direct corridor & 4.50 & 39.8 \\
+Homotopy guidance & 1.24 & 35.7 \\
+\textbf{Guidance + HCDP} & 3.07 & \textbf{42.4} \\
 \bottomrule
 \end{tabular}
+\vspace{-4pt}
 \end{table}
 
-We examine whether increasing the number of
-independent samples or the initial noise magnitude
-enables the frozen planner to recover missing
-maneuvers.
+Table~\ref{tab:maneuver_diversity} distinguishes geometric spread from functional maneuver coverage: quadrupling stochastic samples ($K=4\to 16$) raises lateral spread by $60\%$ ($0.15\to 0.24\,$m) yet improves feasible passing availability by only 1.8 percentage points ($30.1\%\to 31.9\%$). In contrast, Guidance + HCDP reaches \textbf{42.4\%} passing availability—surpassing direct corridors ($39.8\%$) despite lower raw spread ($3.07$ vs.\ $4.50\,$m).
 
-Table~\ref{tab:maneuver_diversity} shows that
-increasing the sampling budget from four to sixteen
-candidates increases lateral trajectory spread by
-60\%, but improves feasible passing availability
-by only 1.8 percentage points.
-
-Increasing the initial noise magnitude produces
-greater geometric dispersion, yet the improvement
-in functional coverage remains limited.
-
-In contrast, homotopy-guided diffusion with
-maneuver-consistency correction increases feasible
-passing availability to 42.4\%.
-
-Interestingly, direct corridor proposals exhibit
-larger geometric spread than homotopy-consistent
-diffusion proposals, but lower passing availability.
-
-These observations reveal a fundamental distinction:
-diversity in trajectory space does not necessarily
-translate into diversity in feasible behavior.
-A candidate set may contain geometrically distinct
-trajectories while repeatedly realizing the same
-underlying maneuver.
-
-
-\paragraph{Asymmetric directional responsiveness.}
-
-To understand why lateral maneuvers are difficult
-to preserve, we investigate the response of the
-frozen denoiser to matched directional perturbations.
-
-Given an intermediate diffusion state
-$\mathbf{x}_t$, let $\boldsymbol{\delta}_u$
-denote a clean-space perturbation along direction
-$u \in \{\parallel,\perp\}$, corresponding to
-longitudinal and lateral displacement.
-
-We define the directional retention coefficient as
-
-\begin{equation}
-\eta_u(t)
-=
-\frac{
-\left\langle
-\Delta\boldsymbol{\tau}_u(t),
-\boldsymbol{\delta}_u
-\right\rangle
-}{
-\|\boldsymbol{\delta}_u\|_2^2
-},
-\label{eq:directional_retention}
-\end{equation}
-
-where
-
+To diagnose why lateral alternatives disappear during denoising, we inject matched $2\,$m longitudinal and lateral clean-space perturbations $\boldsymbol{\delta}_u$ ($u\in\{\parallel,\perp\}$) into identical intermediate states $\mathbf{x}_t$ of the frozen denoiser (holding scene, noise, and solver history fixed) and measure directional retention:
 \begin{equation}
 \begin{aligned}
-\Delta\boldsymbol{\tau}_u(t)
-={}&
-\mathcal{D}_{t\rightarrow0}
-\left(
-\mathbf{x}_t+\alpha_t\boldsymbol{\delta}_u
-\right)
-\\
-&-
-\mathcal{D}_{t\rightarrow0}
-\left(\mathbf{x}_t\right),
+\eta_u(t) &= \frac{\langle \Delta\boldsymbol{\tau}_u(t), \boldsymbol{\delta}_u \rangle}{\|\boldsymbol{\delta}_u\|_2^2}, \\
+\Delta\boldsymbol{\tau}_u(t) &= \mathcal{D}_{t\to 0}(\mathbf{x}_t + \alpha_t\boldsymbol{\delta}_u) - \mathcal{D}_{t\to 0}(\mathbf{x}_t),
 \end{aligned}
+\label{eq:directional_retention}
 \end{equation}
+where $\mathcal{D}_{t\to 0}$ is the remaining unguided reverse process. Figure~\ref{fig:asymmetric_responsiveness} reveals a sharp asymmetry: at step~7, median retention is $56.6\%$ longitudinally versus $0.1\%$ laterally. Lateral damping stabilizes routine lane keeping but causes \emph{spatial maneuver loss} under distribution shift—explaining why HCDP is needed to preserve passing geometry (Appendix Fig.~\ref{fig:denoising_measured} shows unguided spread $0.019\,$m vs.\ HCD $+3.24/-3.35\,$m; rollouts in Appendix Fig.~\ref{fig:qualitative_rollouts}), while moving traffic still introduces distinct \emph{temporal execution failures} addressed by order refinement.
 
-and $\mathcal{D}_{t\rightarrow0}$ denotes the
-remaining unguided denoising process.
-The coefficient measures the fraction of the
-applied directional perturbation retained in the
-final trajectory.
-
-We introduce longitudinal and lateral perturbations
-of equal magnitude ($A=2$~m), while holding the
-scene observation, conditioning information,
-initial noise, and solver history fixed.
-
-The interventions are performed on the original
-frozen diffusion backbone, independently of
-homotopy guidance and barrier shielding.
-
-\begin{figure*}[t]
-\centering
-\includegraphics[width=\textwidth]
-{figures/asymmetric_responsiveness.pdf}
-\caption{
-\textbf{Asymmetric directional responsiveness
-in frozen diffusion planning.}
-Longitudinal and lateral perturbations of equal
-magnitude are introduced into identical intermediate
-diffusion states.
-The longitudinal perturbation is substantially
-retained, whereas the lateral perturbation is
-almost entirely suppressed.
-The quantitative comparison reports median final
-directional retention and interquartile ranges
-across 96 observations.
-}
-\label{fig:asymmetric_responsiveness}
-\end{figure*}
-
-Figure~\ref{fig:asymmetric_responsiveness}
-reveals a pronounced asymmetry between longitudinal
-and lateral responsiveness.
-
-For interventions introduced at denoising step 7,
-the median final retention is 56.6\% for longitudinal
-perturbations, compared with only 0.1\% for lateral
-perturbations.
-
-The directional response gap persists across
-different intervention steps, perturbation magnitudes,
-and intervention protocols.
-
-This observation suggests that the learned denoising
-dynamics can accommodate variations in longitudinal
-motion while strongly attenuating spatial deviations
-from the original trajectory.
-
-Such behavior is not necessarily undesirable:
-suppressing unnecessary lateral motion can contribute
-to stable nominal driving. However, when successful
-planning requires an alternative passing side or
-lane transition, the same tendency can suppress
-the spatial variation needed to realize that
-maneuver.
-
-This finding motivates our homotopy-consistent
-diffusion formulation, which explicitly preserves
-the defining spatial properties of a maneuver
-without unnecessarily constraining its longitudinal
-motion.
-
-The observed directional asymmetry provides a
-mechanistic explanation for part of the maneuver
-coverage limitation in the studied backbone.
-Its relationship with closed-loop failure also
-depends on corridor availability, interaction
-feasibility, and downstream selection.
-
-
-\subsection{Qualitative Analysis}
-\label{sec:qualitative_analysis}
-
-\paragraph{Preserving spatial alternatives during denoising.}
-
-We visualize the evolution of maneuver-specific
-trajectories in a representative construction-zone
-scenario, where successful planning requires
-departing from the blocked nominal lane.
-
-Independent diffusion samples exhibit nearly
-identical lateral endpoints, spanning only
-0.019~m at the four-second prediction horizon.
-
-Although homotopy guidance initially introduces
-distinct lateral alternatives, the final raw
-denoising prediction substantially attenuates
-their spatial separation.
-
-By preserving the intended passing side through
-maneuver-consistency correction, HCD recovers
-spatially distinct bypass candidates, whose
-lateral endpoints reach 3.24~m and $-3.35$~m.
-
-This example illustrates that producing different
-maneuver references alone is insufficient.
-The defining spatial choice must also survive
-the learned denoising dynamics.
-
-\paragraph{Decoupling spatial consistency from motion timing.}
-
-An important property of HCD is that maneuver
-preservation does not require tracking a complete
-reference trajectory in time.
-
-In the construction scenario, the generated
-trajectory reaches a longitudinal station of
-9.26~m at the one-second horizon, whereas the
-corresponding reference reaches only 6.79~m.
-
-Direct time-indexed reference matching therefore
-produces a lateral target of $-1.91$~m, while
-station-aligned matching yields $-2.94$~m.
-
-By evaluating lateral consistency at the
-trajectory's own longitudinal station, HCD
-preserves the intended passing geometry while
-allowing the diffusion prior to determine its
-motion timing.
-
-\paragraph{Maneuver availability versus execution.}
-
-\begin{figure*}[t]
-\centering
-\includegraphics[width=0.98\textwidth]
-{figures/rollouts.pdf}
-\caption{
-\textbf{Qualitative comparison of closed-loop
-maneuver execution.}
-Representative interPlan rollouts illustrate
-different failure modes of deterministic offset
-proposals and homotopy-guided diffusion.
-Successful obstacle avoidance requires not only
-collision-free motion, but also sufficient progress
-and completion of the intended maneuver.
-}
-\label{fig:qualitative_rollouts}
-\end{figure*}
-
-Figure~\ref{fig:qualitative_rollouts} presents
-representative closed-loop comparisons in
-stationary-vehicle scenarios.
-
-In the overtaking example, the deterministic
-offset planner fails to satisfy the progress
-and stopped-vehicle passing requirements.
-Conversely, in the nudging example, HCD satisfies
-the progress requirement but fails to complete
-the required passing maneuver.
-
-These examples demonstrate that geometric
-diversity and collision avoidance alone are
-insufficient for successful driving.
-
-A useful maneuver must remain available through
-generation and safety correction, be selected
-under the appropriate interaction conditions,
-and ultimately be completed during closed-loop
-execution.
-
-
-\subsection{Ablation Studies}
+\subsection{Ablations, Matched Factorial, Stability, and Runtime}
 \label{sec:ablation}
 
-We conduct controlled experiments to isolate
-the contributions of homotopy-guided exploration,
-learned trajectory generation, maneuver consistency,
-and contingent barrier shielding.
-
-Unless otherwise specified, all ablations are
-evaluated on the same 80 interPlan scenarios using
-the same frozen diffusion backbone.
-
-\paragraph{Effect of structured maneuver exploration.}
-
 \begin{table}[t]
 \centering
-\caption{
-Controlled comparison of candidate generation
-strategies on interPlan-80.
-NC and Comfort denote the mean no-at-fault
-collision and comfort components, respectively.
-}
-\label{tab:controlled_generation}
-\small
+\caption{\textbf{Matched $2\times 2$ factorial on interPlan-80} comparing direct geometric corridors and homotopy-guided diffusion with and without symmetric natural order refinement under identical downstream gating, shielding, selection, and shared nominal neighbor forecasts.}
+\label{tab:matched_factorial}
+\footnotesize
+\renewcommand{\arraystretch}{0.90}
 \setlength{\tabcolsep}{3.5pt}
-\begin{tabular}{lrrr}
+\begin{tabular}{@{}lrrr@{}}
 \toprule
-Generation strategy
-& Score
-& NC (\%)
-& Comfort (\%) \\
+Trajectory generator & w/o Order & w/ Order & $\Delta$ \\
 \midrule
-
-Diffusion Planner
-& 24.76 & 52.50 & 55.00 \\
-
-DP + native guidance
-& 16.07 & -- & -- \\
-
-Single + CBF
-& 35.44 & 93.75 & 47.50 \\
-
-Random ($K=4$) + CBF
-& 37.23 & 91.88 & 48.75 \\
-
-Random ($K=16$) + CBF
-& 40.09 & 92.50 & 51.25 \\
-
-Offset + CBF
-& 46.54 & 87.50 & 51.25 \\
-
-Direct corridor + CBF
-& 49.98 & 87.50 & 45.00 \\
-
-HCD (shared forecasts)
-& 52.90 & 93.13 & 57.50 \\
-
+Direct corridor & 49.98 & 46.57 & $-3.41$ \\
+Guided diffusion (shared) & 52.90 & \textbf{60.12} & $+7.22$ \\
 \midrule
-
-\textbf{HCD (Ours)}
-& \textbf{53.93}
-& 91.88
-& \textbf{57.50} \\
-
+Guided diffusion gain & $+2.92$ & $\mathbf{+13.55}$ & $\mathbf{+10.63}$ \\
 \bottomrule
 \end{tabular}
+\vspace{-4pt}
 \end{table}
-
-As shown in Table~\ref{tab:controlled_generation},
-increasing the stochastic sampling budget from
-four to sixteen trajectories improves the planning
-score from 37.23 to 40.09.
-
-HCD achieves 53.93 using only four candidates,
-outperforming the sixteen-sample control by
-13.84 points.
-
-This result complements our mechanistic analysis
-in Section~\ref{sec:maneuver_collapse}:
-allocating inference effort to distinct
-maneuver alternatives is more effective in
-these scenarios than repeatedly sampling
-from the same learned distribution.
-
-\paragraph{Effect of diffusion-based maneuver refinement.}
-
-To examine whether the learned diffusion prior
-contributes beyond geometric exploration, we
-compare HCD with deterministic lateral offsets
-and direct execution of the same corridor
-references.
-
-Direct corridor execution achieves 49.98,
-demonstrating the substantial benefit of
-explicit maneuver alternatives alone.
-
-When using shared nominal neighbor forecasts,
-HCD further improves the planning score to
-52.90 and the comfort component from 45.00\%
-to 57.50\%.
-
-These results suggest that the learned motion
-prior contributes beyond spatial proposal
-construction, enabling the planner to adapt
-motion within the specified maneuver geometry.
-
-However, deterministic proposals remain strong
-alternatives, and the benefits of learned
-conditioning are scenario-dependent.
-
-
-\paragraph{Effect of homotopy guidance and maneuver consistency.}
 
 \begin{table}[t]
 \centering
-\caption{
-Factorial ablation of homotopy guidance and
-Homotopy-Consistent Denoising Projection (HCDP).
-All configurations retain the corresponding
-maneuver-specific initialization.
-}
-\label{tab:homotopy_ablation}
-\small
-\setlength{\tabcolsep}{5pt}
-\begin{tabular}{lccr}
+\caption{Controlled generation strategies and component ablations on \textbf{interPlan-80}. Upstream removals ($^\dagger$) are evaluated on HCD w/o Natural Order (53.91) before adding symmetric natural order refinement ($+5.53\to 59.45$).}
+\label{tab:ablation_all}
+\scriptsize
+\renewcommand{\arraystretch}{0.90}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrrr@{}}
 \toprule
-Configuration
-& Guidance
-& HCDP
-& Score \\
+Method / Configuration & Score & NC & DAC & Comf. \\
 \midrule
-
-Initialization only
-& $\times$
-& $\times$
-& 33.28 \\
-
-HCDP only
-& $\times$
-& $\checkmark$
-& 37.89 \\
-
-Guidance only
-& $\checkmark$
-& $\times$
-& 46.61 \\
-
-\textbf{HCD}
-& $\checkmark$
-& $\checkmark$
-& \textbf{53.93} \\
-
+Diffusion Planner & 24.76 & 52.5 & 86.3 & 55.0 \\
+DP + native guidance & 16.07 & 39.4 & 76.3 & 32.5 \\
+Single + CBF & 35.44 & 93.8 & 85.0 & 47.5 \\
+Random-K4 + CBF & 37.23 & 91.9 & 90.0 & 48.8 \\
+Random-K16 + CBF & 40.09 & 92.5 & 88.8 & 51.3 \\
+Offset + CBF & 46.54 & 87.5 & 96.3 & 51.3 \\
+Direct + CBF & 49.98 & 87.5 & 91.3 & 45.0 \\
+\midrule
+Init only$^\dagger$ (no Guidance, no HCDP) & 33.28 & 89.4 & 87.5 & 52.5 \\
+HCDP only$^\dagger$ (no Guidance) & 37.89 & 85.6 & 85.0 & 48.8 \\
+HCD w/o HCDP$^\dagger$ (Guidance only) & 46.61 & 88.8 & 92.5 & 61.3 \\
+HCD w/o CBF$^\dagger$ & 37.82 & 87.5 & 87.5 & 62.5 \\
+HCD w/o Natural Order & 53.91 & 91.9 & 95.0 & 57.5 \\
+\midrule
+\textbf{HCD (Ours)} & \textbf{59.45} & 91.9 & \textbf{100.0} & \textbf{63.8} \\
 \bottomrule
 \end{tabular}
+\vspace{-4pt}
 \end{table}
 
-Table~\ref{tab:homotopy_ablation} investigates
-the complementary effects of homotopy guidance
-and maneuver-consistency correction.
+\paragraph{When does learned diffusion outperform geometric corridors?}
+Table~\ref{tab:matched_factorial} tests whether learned diffusion adds value beyond directly executing HD-map corridors when both share the identical shared neighbor-forecast policy, gate, natural order refinement, shield, and selector. Without order refinement, guided diffusion leads modestly ($+2.92$). With identical natural order refinement, direct corridors \emph{drop} $-3.41$ (to 46.57) while guided diffusion \emph{gains} $+7.22$ (to 60.12)—yielding a matched advantage of $\mathbf{+13.55}$ and a super-additive interaction of $\mathbf{+10.63}$ (bootstrap CIs exclude zero; Appendix Table~\ref{tab:paired}). Roughly $80.6\%$ of this gain arises in dense lane-changing traffic, where rigid geometric references lack traffic-adapted speed--curvature geometry for longitudinal retiming, whereas diffusion trajectories align cleanly with natural passing orders. Comparing branch-specific HCD (59.45) to shared-forecast HCD (60.12) confirms the main gain stems from structured ego generation.
 
-Introducing homotopy guidance increases the
-planning score from 33.28 to 46.61.
-Adding HCDP further improves the score by
-7.32 points.
-
-Conversely, applying HCDP without iterative
-guidance increases the score from 33.28 to 37.89,
-but remains substantially below the complete
-configuration.
-
-These findings demonstrate that guiding the
-generation process and restoring maneuver
-consistency play complementary roles.
-
-Homotopy guidance introduces spatial structure
-throughout trajectory generation, whereas HCDP
-recovers defining maneuver properties that
-remain insufficiently preserved by the
-denoising dynamics.
-
-
-\paragraph{Effect of contingent barrier shielding.}
-
-\begin{table}[t]
-\centering
-\caption{
-Contribution of individual HCD components.
-The results characterize the effect of removing
-each component under the corresponding
-controlled evaluation configuration.
-}
-\label{tab:component_ablation}
-\small
-\begin{tabular}{lrr}
-\toprule
-Configuration
-& Score
-& $\Delta$ \\
-\midrule
-
-HCD w/o HCDP
-& 46.61 & -7.32 \\
-
-HCD w/o CBF shielding
-& 37.82 & -16.10 \\
-
-HCD w/ shared forecasts
-& 52.90 & -1.03 \\
-
-\midrule
-
-\textbf{HCD (Ours)}
-& \textbf{53.93} & -- \\
-
-\bottomrule
-\end{tabular}
-\end{table}
-
-Removing contingent barrier shielding decreases
-the planning score from 53.93 to 37.82,
-highlighting the importance of assessing
-candidate feasibility before execution.
-
-Homotopy-consistent generation can restore
-spatially meaningful alternatives, but does
-not independently ensure their compatibility
-with surrounding traffic or road boundaries.
-
-Barrier shielding complements structured
-generation by correcting local violations
-and assessing the risk associated with
-candidate maneuvers.
-
-Replacing branch-specific predictions with
-shared nominal forecasts results in a
-comparatively modest performance reduction
-of 1.03 points, suggesting that the principal
-benefit of HCD originates from structured
-ego maneuver generation.
-
-
-\paragraph{From maneuver preservation to closed-loop execution.}
-
-To further examine whether restored maneuvers
-translate into successful driving, we analyze
-the survival of task-relevant candidates
-through successive planning stages.
-
-For static-obstruction scenarios, the fraction
-of observations containing the required bypass
-increases from 8.2\% after raw denoising to
-14.9\% after maneuver-consistency correction.
-
-However, candidate recovery does not
-necessarily guarantee successful execution.
-A recovered maneuver may remain infeasible
-under traffic interactions or may not be
-selected by the downstream planner.
-
-Matched counterfactual experiments further
-show that replacing downstream selection
-or removing barrier correction cannot
-consistently recover scenarios in which
-appropriate upstream candidates are missing.
-
-Together, these results support the central
-design principle of HCD: effective behavioral
-generalization requires the coordinated
-discovery, preservation, and feasibility-aware
-execution of distinct maneuver alternatives.
+\paragraph{Component ablations, stability, and runtime.}
+Table~\ref{tab:ablation_all} shows that Random-K16 + CBF (40.09) still trails four-branch HCD by 19.36 points, while native guidance drops to 16.07. Homotopy guidance ($+13.33$ over initialization), HCDP ($+7.30$; lifting static bypass availability from $8.2\%$ to $14.9\%$), CBF shielding ($+16.09$), and symmetric natural order refinement ($+5.53$, reaching $100.0\%$ DAC and $63.8\%$ comfort) play complementary roles.
+Across three denoising seeds $\{42,123,456\}$ on interPlan-80, HCD achieves \textbf{59.35\,$\pm$\,1.68} vs.\ 52.36\,$\pm$\,2.11 for HCD w/o Natural Order (paired $+6.99\pm 1.26$; 19 zero-score failures resolved with zero regressions across 240 rollouts). On a 4-thread CPU (Appendix Table~\ref{tab:runtime}), HCD averages \textbf{384.3\,ms} per tick ($1.26\times$ Diffusion Planner's 305.3\,ms), with corridor extraction ($2.6\%$), barrier shielding ($2.5\%$), and gated natural order refinement ($1.1\%$, median $0.0\,$ms) adding lightweight overhead.
